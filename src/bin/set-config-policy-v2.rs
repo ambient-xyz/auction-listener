@@ -2,30 +2,28 @@ use ambient_auction_api::{
     ConfigPolicyV2, ConfigPolicyV2Flag, ConfigPolicyV2Flags, Pubkey as ApiPubkey, RequestTier,
     RequestTierConfigV2, CONFIG_POLICY_V2_ADMIN_CAPACITY, CONFIG_POLICY_V2_SERVICE_CAPACITY,
 };
+use ambient_auction_listener::{
+    v2_tx::{self, V2TxOptions},
+    CLIENT_URL,
+};
 use anyhow::{anyhow, bail, Result};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::{
-    commitment_config::CommitmentConfig,
-    instruction::Instruction,
-    message::{v0::Message, VersionedMessage},
-    pubkey::Pubkey,
-    signature::read_keypair_file,
-    signer::Signer,
-    transaction::VersionedTransaction,
+    instruction::Instruction, pubkey::Pubkey, signature::read_keypair_file, signer::Signer,
 };
 use std::path::PathBuf;
-
-const DEFAULT_RPC_URL: &str = "http://localhost:8899";
 
 #[derive(Parser, Debug)]
 struct Cli {
     /// Solana RPC cluster URL
-    #[arg(short = 'r', long, default_value = DEFAULT_RPC_URL)]
+    #[arg(short = 'r', long, default_value = CLIENT_URL)]
     cluster_rpc: String,
     /// Admin keypair used as both config authority and fee payer
     #[arg(long)]
     authority_keypair: PathBuf,
+    #[command(flatten)]
+    tx_options: V2TxOptions,
     #[command(subcommand)]
     command: Command,
 }
@@ -490,27 +488,6 @@ async fn fetch_config_policy(client: &RpcClient, policy_pda: Pubkey) -> Result<C
         .map_err(|err| anyhow!("failed to decode ConfigPolicyV2: {err}"))
 }
 
-async fn send_patch(
-    client: &RpcClient,
-    authority: &solana_sdk::signature::Keypair,
-    ix: Instruction,
-) -> Result<()> {
-    let tx = VersionedTransaction::try_new(
-        VersionedMessage::V0(Message::try_compile(
-            &authority.pubkey(),
-            &[ix],
-            &[],
-            client.get_latest_blockhash().await?,
-        )?),
-        &[authority],
-    )?;
-    let sig = client
-        .send_and_confirm_transaction_with_spinner(&tx)
-        .await?;
-    eprintln!("Signature: {sig}");
-    Ok(())
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -518,7 +495,7 @@ async fn main() -> Result<()> {
         .map_err(|err| anyhow!("failed to read authority keypair: {err}"))?;
     let authority_pubkey = authority.pubkey();
     let policy_pda = ambient_auction_client::sdk::find_config_policy_v2(ambient_auction_client::ID);
-    let client = RpcClient::new_with_commitment(cli.cluster_rpc, CommitmentConfig::confirmed());
+    let client = v2_tx::new_rpc_client(&cli.cluster_rpc);
     let policy = fetch_config_policy(&client, policy_pda).await?;
 
     ensure_admin(&policy, authority_pubkey)?;
@@ -531,7 +508,14 @@ async fn main() -> Result<()> {
     println!("After: {}", patch.after);
 
     if let Some(ix) = patch.instruction {
-        send_patch(&client, &authority, ix).await?;
+        let sig = v2_tx::send_and_confirm_v2_instructions(
+            &client,
+            &authority,
+            std::slice::from_ref(&ix),
+            &cli.tx_options,
+        )
+        .await?;
+        eprintln!("Signature: {sig}");
     } else {
         println!("No-op: requested value already matches current policy");
     }
@@ -546,8 +530,9 @@ mod tests {
 
     fn args_for(command: Command) -> Cli {
         Cli {
-            cluster_rpc: DEFAULT_RPC_URL.to_string(),
+            cluster_rpc: CLIENT_URL.to_string(),
             authority_keypair: "authority.json".into(),
+            tx_options: V2TxOptions::default(),
             command,
         }
     }
@@ -685,5 +670,29 @@ mod tests {
         assert_eq!(args.dispute_verification_window_slots, 7);
         assert_eq!(args.paid_verification_dispute_window_slots, 11);
         assert_eq!(args.paid_verification_dispute_bond_lamports, 13);
+    }
+
+    #[test]
+    fn set_config_policy_v2_accepts_shared_v2_tx_flags() {
+        let lookup_table = Pubkey::new_unique().to_string();
+
+        let parsed = Cli::try_parse_from([
+            "set-config-policy-v2",
+            "--authority-keypair",
+            "authority.json",
+            "--lookup-table",
+            &lookup_table,
+            "--compute-unit-limit",
+            "200000",
+            "--compute-unit-price",
+            "1000",
+            "flags",
+            "--set-bits",
+            "48",
+        ]);
+        assert!(
+            parsed.is_ok(),
+            "expected shared v2 tx flags to parse: {parsed:?}"
+        );
     }
 }
