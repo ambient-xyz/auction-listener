@@ -1,4 +1,3 @@
-use crate::yellowstone_grpc::YellowstoneGrpcError;
 use solana_client::client_error::ClientError;
 use solana_sdk::{program_error::ProgramError, pubkey::Pubkey, signer::SignerError};
 use thiserror::Error;
@@ -15,8 +14,6 @@ pub enum Error {
     SolanaProgram(#[from] ProgramError),
     #[error("I/O Error: {0}")]
     IO(#[from] std::io::Error),
-    #[error("Yellowstone Client Error: {0}")]
-    YellowstoneGrpc(#[from] YellowstoneGrpcError),
     #[error("Pubkey Parsing Error: {0}")]
     ParsePubkeyError(#[from] solana_sdk::pubkey::ParsePubkeyError),
     #[error("Signer error: {0}")]
