@@ -211,7 +211,7 @@ mod tests {
             "model": "gpt-4",
             "messages": [
                 {
-                    "role": "user"
+                    "role": "developer"
                 }
             ]
         }"#;

@@ -175,23 +175,19 @@ fn print_policy_summary(
     policy_pda: Pubkey,
     initial_admin_authority: Pubkey,
     service_authority: Pubkey,
-    minimum_bundle_auction_pairs: u64,
-    max_auction_credits_per_update: u64,
-    v2_verifiers_per_auction: u8,
-    v2_verifier_quorum: u8,
-    policy_flags: ConfigPolicyV2Flags,
-    windows: StandardTierWindows,
+    policy: &ConfigPolicyV2,
 ) {
+    let windows = standard_tier_windows(policy);
     println!("Config policy PDA: {policy_pda}");
     println!("Initial admin authority: {initial_admin_authority}");
     println!("Service authority: {service_authority}");
-    println!("Policy flags: {}", policy_flags.bits());
+    println!("Policy flags: {}", policy.policy_flags.bits());
     println!(
         "Runtime settings: minimum_bundle_auction_pairs={} max_auction_credits_per_update={} v2_verifiers_per_auction={} v2_verifier_quorum={}",
-        minimum_bundle_auction_pairs,
-        max_auction_credits_per_update,
-        v2_verifiers_per_auction,
-        v2_verifier_quorum,
+        policy.minimum_bundle_auction_pairs,
+        policy.max_auction_credits_per_update,
+        policy.v2_verifiers_per_auction,
+        policy.v2_verifier_quorum,
     );
     println!(
         "Standard tier windows: settlement={} result={} verification={} claim={}",
@@ -281,12 +277,7 @@ fn main() -> Result<(), String> {
         policy_pda,
         args.initial_admin_authority,
         args.service_authority,
-        policy.minimum_bundle_auction_pairs,
-        policy.max_auction_credits_per_update,
-        policy.v2_verifiers_per_auction,
-        policy.v2_verifier_quorum,
-        policy.policy_flags,
-        standard_tier_windows(&policy),
+        &policy,
     );
     if let Some(test_validator_account_file) = args.test_validator_account_file.as_deref() {
         write_test_validator_account_file(test_validator_account_file, policy_pda, policy)?;

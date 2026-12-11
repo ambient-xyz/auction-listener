@@ -1,16 +1,11 @@
-use crate::listener::AuctionClient;
-use crate::yellowstone_grpc::YellowstoneGrpcError;
 use ambient_auction_api::{Auction, Bid, BidStatus, JobRequest, RequestBundle, RequestTier};
 use axum::http::HeaderMap;
-use base64::prelude::BASE64_STANDARD;
-use base64::Engine as _;
 use futures_util::StreamExt as _;
 use futures_util::{stream::BoxStream, Stream};
 use reqwest_eventsource::{CannotCloneRequestError, Event, EventSource};
 use serde::{Deserialize, Serialize};
 use solana_client::{client_error::ClientError, nonblocking::pubsub_client::PubsubClientError};
 use solana_sdk::pubkey::ParsePubkeyError;
-use solana_sdk::signature::Keypair;
 use solana_sdk::{message::CompileError, pubkey::Pubkey, signer::SignerError};
 use std::collections::HashMap;
 use std::error::Error as _;
@@ -19,14 +14,11 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use std::time::Duration;
 use std::vec;
-use std::{future::Future, net::IpAddr, sync::Arc};
+use std::{future::Future, net::IpAddr};
 use thiserror::Error as ThisError;
 use tokenizer::ChatMessage;
 use tokio::sync::mpsc::error::SendError;
-use tokio::sync::oneshot;
 use tracing::{info_span, instrument, Instrument as _};
-use wolf_crypto::buf::Iv;
-use yellowstone_grpc_client::GeyserGrpcClientError;
 
 pub const TIMEOUT: Duration = Duration::from_secs(1200);
 
@@ -206,25 +198,6 @@ pub enum ToolChoice {
     Object(HashMap<String, serde_json::Value>),
 }
 
-#[derive(Debug)]
-pub struct SubmitJobArgs {
-    /// The keypair that will pay for the auction
-    pub payer_keypair: Arc<Keypair>,
-    /// The maximum amount of Lamports to spend on the auction. This is paid into escrow.
-    pub max_price: u64,
-    pub max_price_per_output_token: u64,
-    /// A pubsub + RPC client wrapped in an Arc for convenient sharing.
-    pub client: Arc<AuctionClient>,
-    pub additional_bundles: Option<u64>,
-    pub encrypt_with_client_publickey: Option<[u8; 32]>,
-    // pub node_private_key: Option<[u8; 32]>,
-    pub inference_args: InferenceArgs,
-    pub duration_tier: Option<RequestTier>,
-    pub context_tier_override: Option<RequestTier>,
-    pub input_data_account: Option<Pubkey>,
-    pub reclaim: Option<bool>,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct InferenceRequest {
     /// The job request key
@@ -347,10 +320,6 @@ pub enum Error {
     BundleSaturated,
     #[error("BUG: Account data bytes mismatch: {0}")]
     Bytemuck(bytemuck::PodCastError),
-    #[error("Yellowstone Client Error: {0}")]
-    YellowstoneGrpc(#[from] YellowstoneGrpcError),
-    #[error("Yellowstone GRPC Client Error: {0}")]
-    Grpc(#[from] GeyserGrpcClientError),
     #[error("Auction Listener Error: {0}")]
     AuctionListener(#[from] crate::error::Error),
     #[error("Error encrypting inference")]
@@ -503,26 +472,6 @@ pub struct ContentDelta {
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<StreamingToolCall>>,
-}
-
-impl ContentDelta {
-    pub fn encrypt(&mut self, shared_secret: [u8; 32], iv: Iv) -> Result<(), AuctionError> {
-        if let Some(text) = &self.content {
-            self.content = Some(BASE64_STANDARD.encode(encrypt_with_iv(
-                text.as_bytes(),
-                shared_secret,
-                iv.copy(),
-            )?));
-        }
-        if let Some(text) = &self.reasoning_content {
-            self.reasoning_content = Some(BASE64_STANDARD.encode(encrypt_with_iv(
-                text.as_bytes(),
-                shared_secret,
-                iv,
-            )?));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -929,56 +878,6 @@ pub async fn completion(
             ))
         }
     }
-}
-
-///Waits for a `JobRequest` with pubkey `job` to be verified.
-#[instrument]
-pub async fn wait_for_verification(client: Arc<AuctionClient>, job: Pubkey) -> Result<bool, Error> {
-    log::info!("Waiting for verification");
-    let (ready_tx, ready_rx) = oneshot::channel();
-    let task =
-        tokio::spawn(async move { client.wait_for_job_verification(job, Some(ready_tx)).await });
-    if ready_rx.await.is_err() {
-        return Ok(false);
-    }
-    Ok(task
-        .await?
-        .inspect_err(|e| {
-            log::info!("Failed while waiting for verification: {e}");
-        })
-        .map(|v| v.0)
-        .unwrap_or(false))
-}
-
-/// Encrypts `plaintext` with `shared_secret` using AES-256-CTR.
-///
-/// The initialization vector is always randomly generated to prevent potential misuse.
-#[allow(clippy::result_large_err)]
-pub fn encrypt(plaintext: &[u8], shared_secret: [u8; 32]) -> Result<(Vec<u8>, [u8; 16]), Error> {
-    let iv = rand::random();
-    let encrypted = encrypt_with_iv(plaintext, shared_secret, Iv::new(iv))?;
-
-    Ok((encrypted, iv))
-}
-
-/// Encrypts `plaintext` with `shared_secret` using AES-256-CTR and the provided
-/// initialization vector.
-#[allow(clippy::result_large_err)]
-pub fn encrypt_with_iv(
-    plaintext: &[u8],
-    shared_secret: [u8; 32],
-    iv: Iv,
-) -> Result<Vec<u8>, Error> {
-    use wolf_crypto::aes::{AesCtr, Key};
-    let key = Key::Aes256(shared_secret);
-    let mut encrypted = vec![0; plaintext.len()];
-    AesCtr::new(&key, &iv)
-        .map_err(|_| Error::InferenceEncryption)?
-        .try_apply_keystream(plaintext, &mut encrypted)
-        .unit_err(())
-        .map_err(|_| Error::InferenceEncryption)?;
-
-    Ok(encrypted)
 }
 
 #[cfg(test)]
