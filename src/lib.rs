@@ -2,6 +2,7 @@ use solana_sdk::pubkey::Pubkey;
 
 pub mod error;
 pub mod run;
+pub mod v2_tx;
 
 #[cfg(test)]
 pub mod tests;

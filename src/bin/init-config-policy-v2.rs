@@ -1,23 +1,21 @@
 use ambient_auction_api::{ConfigPolicyV2, ConfigPolicyV2Flag, ConfigPolicyV2Flags};
-use ambient_auction_listener::CLIENT_URL;
+use ambient_auction_listener::{
+    v2_tx::{self, V2TxOptions},
+    CLIENT_URL,
+};
+use anyhow::{anyhow, bail, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use clap::Parser;
 use serde::Serialize;
 use solana_account_decoder_client_types::{UiAccount, UiAccountData, UiAccountEncoding};
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::{
-    commitment_config::CommitmentConfig,
-    message::{v0::Message, VersionedMessage},
     pubkey::Pubkey,
     rent::Rent,
     signature::{read_keypair_file, Keypair},
     signer::Signer as _,
-    transaction::VersionedTransaction,
 };
-use std::{
-    fmt::Display,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 const STANDARD_TIER_CONFIG_INDEX: usize = 2;
 
@@ -65,6 +63,8 @@ struct Args {
     /// Override the verifier quorum required for each V2 auction
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
     v2_verifier_quorum: Option<u8>,
+    #[command(flatten)]
+    tx_options: V2TxOptions,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -88,10 +88,6 @@ struct StandardTierWindows {
 struct TestValidatorAccountFile {
     pubkey: String,
     account: UiAccount,
-}
-
-fn strerr<E: Display>(arg: E) -> String {
-    format!("There was an error: {arg}")
 }
 
 fn standard_tier_window_overrides(args: &Args) -> StandardTierWindowOverrides {
@@ -199,7 +195,7 @@ fn write_test_validator_account_file(
     path: &Path,
     policy_pda: Pubkey,
     policy: ConfigPolicyV2,
-) -> Result<(), String> {
+) -> Result<()> {
     let encoded_policy = BASE64_STANDARD.encode(bytemuck::bytes_of(&policy));
     let account_file = TestValidatorAccountFile {
         pubkey: policy_pda.to_string(),
@@ -213,8 +209,9 @@ fn write_test_validator_account_file(
         },
     };
 
-    let encoded = serde_json::to_vec_pretty(&account_file).map_err(strerr)?;
-    std::fs::write(path, encoded).map_err(strerr)
+    let encoded = serde_json::to_vec_pretty(&account_file)?;
+    std::fs::write(path, encoded)
+        .with_context(|| format!("failed to write account file {}", path.display()))
 }
 
 async fn initialize_config_policy(
@@ -223,11 +220,12 @@ async fn initialize_config_policy(
     initial_admin_authority: Pubkey,
     service_authority: Pubkey,
     policy: ConfigPolicyV2,
-) -> Result<(), String> {
+    tx_options: &V2TxOptions,
+) -> Result<()> {
     let config_policy_lamports = client
         .get_minimum_balance_for_rent_exemption(ConfigPolicyV2::LEN)
         .await
-        .map_err(strerr)?;
+        .context("failed to fetch rent-exempt balance for ConfigPolicyV2")?;
     let ix = ambient_auction_client::sdk::init_config_policy_v2(
         ambient_auction_client::ID,
         payer.pubkey(),
@@ -236,32 +234,22 @@ async fn initialize_config_policy(
         service_authority,
         policy,
     );
-    let tx = VersionedTransaction::try_new(
-        VersionedMessage::V0(
-            Message::try_compile(
-                &payer.pubkey(),
-                &[ix],
-                &[],
-                client.get_latest_blockhash().await.map_err(strerr)?,
-            )
-            .map_err(strerr)?,
-        ),
-        &[payer],
+    let sig = v2_tx::send_and_confirm_v2_instructions(
+        client,
+        payer,
+        std::slice::from_ref(&ix),
+        tx_options,
     )
-    .map_err(strerr)?;
-    let sig = client
-        .send_and_confirm_transaction_with_spinner(&tx)
-        .await
-        .map_err(strerr)?;
+    .await?;
 
     eprintln!("Signature: {sig}");
     Ok(())
 }
 
-fn main() -> Result<(), String> {
+fn main() -> Result<()> {
     let args = Args::parse();
     if args.test_validator_account_file.is_none() && args.payer_keypair.is_none() {
-        return Err("pass --test-validator-account-file, --payer-keypair, or both".to_string());
+        bail!("pass --test-validator-account-file, --payer-keypair, or both");
     }
     let standard_tier_window_overrides = standard_tier_window_overrides(&args);
     let policy = desired_policy(
@@ -287,21 +275,19 @@ fn main() -> Result<(), String> {
         );
     }
     if let Some(payer_keypair) = args.payer_keypair.as_deref() {
-        let payer = read_keypair_file(payer_keypair).map_err(strerr)?;
-        let rpc = RpcClient::new_with_commitment(
-            args.cluster_rpc.unwrap_or(CLIENT_URL.to_string()),
-            CommitmentConfig::confirmed(),
-        );
+        let payer = read_keypair_file(payer_keypair)
+            .map_err(|err| anyhow!("failed to read payer keypair: {err}"))?;
+        let rpc = v2_tx::new_rpc_client(args.cluster_rpc.as_deref().unwrap_or(CLIENT_URL));
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .map_err(strerr)?
+            .build()?
             .block_on(initialize_config_policy(
                 &rpc,
                 &payer,
                 args.initial_admin_authority,
                 args.service_authority,
                 policy,
+                &args.tx_options,
             ))?;
     }
     Ok(())
@@ -446,5 +432,32 @@ mod tests {
         assert_eq!(policy.max_auction_credits_per_update, 42);
         assert_eq!(policy.v2_verifiers_per_auction, 2);
         assert_eq!(policy.v2_verifier_quorum, 1);
+    }
+
+    #[test]
+    fn init_config_policy_v2_accepts_shared_v2_tx_flags() {
+        let initial_admin_authority = Pubkey::new_unique().to_string();
+        let service_authority = Pubkey::new_unique().to_string();
+        let lookup_table = Pubkey::new_unique().to_string();
+
+        let parsed = Args::try_parse_from([
+            "init-config-policy-v2",
+            "--initial-admin-authority",
+            &initial_admin_authority,
+            "--service-authority",
+            &service_authority,
+            "--payer-keypair",
+            "payer.json",
+            "--lookup-table",
+            &lookup_table,
+            "--compute-unit-limit",
+            "200000",
+            "--compute-unit-price",
+            "1000",
+        ]);
+        assert!(
+            parsed.is_ok(),
+            "expected shared v2 tx flags to parse: {parsed:?}"
+        );
     }
 }

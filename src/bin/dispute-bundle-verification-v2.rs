@@ -1,23 +1,17 @@
 use ambient_auction_api::BundleVerificationDisputeV2Kind;
+use ambient_auction_listener::{
+    v2_tx::{self, V2TxOptions},
+    CLIENT_URL,
+};
 use anyhow::{anyhow, Result};
 use clap::{Parser, ValueEnum};
-use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_sdk::{
-    commitment_config::CommitmentConfig,
-    message::{v0::Message, VersionedMessage},
-    pubkey::Pubkey,
-    signature::read_keypair_file,
-    signer::Signer,
-    transaction::VersionedTransaction,
-};
+use solana_sdk::{pubkey::Pubkey, signature::read_keypair_file, signer::Signer};
 use std::path::PathBuf;
-
-const DEFAULT_RPC_URL: &str = "http://localhost:8899";
 
 #[derive(Parser, Debug)]
 struct Cli {
     /// Solana RPC cluster URL
-    #[arg(short = 'r', long, default_value = DEFAULT_RPC_URL)]
+    #[arg(short = 'r', long, default_value = CLIENT_URL)]
     cluster_rpc: String,
     /// Keypair that pays for the dispute account and any configured dispute bond
     #[arg(long)]
@@ -31,6 +25,8 @@ struct Cli {
     /// Account that receives the rent refund and any refundable dispute bond
     #[arg(long)]
     bond_refund_recipient: Option<Pubkey>,
+    #[command(flatten)]
+    tx_options: V2TxOptions,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -68,19 +64,14 @@ async fn main() -> Result<()> {
         },
     );
 
-    let client = RpcClient::new_with_commitment(cli.cluster_rpc, CommitmentConfig::confirmed());
-    let tx = VersionedTransaction::try_new(
-        VersionedMessage::V0(Message::try_compile(
-            &dispute_payer_pubkey,
-            &[ix],
-            &[],
-            client.get_latest_blockhash().await?,
-        )?),
-        &[&dispute_payer],
-    )?;
-    let sig = client
-        .send_and_confirm_transaction_with_spinner(&tx)
-        .await?;
+    let client = v2_tx::new_rpc_client(&cli.cluster_rpc);
+    let sig = v2_tx::send_and_confirm_v2_instructions(
+        &client,
+        &dispute_payer,
+        std::slice::from_ref(&ix),
+        &cli.tx_options,
+    )
+    .await?;
 
     println!("Bundle escrow: {}", cli.bundle_escrow);
     println!("Bundle verification dispute: {bundle_verification_dispute}");
@@ -89,4 +80,35 @@ async fn main() -> Result<()> {
     println!("Signature: {sig}");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispute_bundle_verification_v2_accepts_shared_v2_tx_flags() {
+        let bundle_escrow = Pubkey::new_unique().to_string();
+        let lookup_table = Pubkey::new_unique().to_string();
+
+        let parsed = Cli::try_parse_from([
+            "dispute-bundle-verification-v2",
+            "--dispute-payer-keypair",
+            "payer.json",
+            "--bundle-escrow",
+            &bundle_escrow,
+            "--kind",
+            "missed-verification",
+            "--lookup-table",
+            &lookup_table,
+            "--compute-unit-limit",
+            "200000",
+            "--compute-unit-price",
+            "1000",
+        ]);
+        assert!(
+            parsed.is_ok(),
+            "expected shared v2 tx flags to parse: {parsed:?}"
+        );
+    }
 }
