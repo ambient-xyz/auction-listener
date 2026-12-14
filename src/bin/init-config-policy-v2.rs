@@ -1,4 +1,7 @@
-use ambient_auction_api::{ConfigPolicyV2, ConfigPolicyV2Flag, ConfigPolicyV2Flags};
+use ambient_auction_api::{
+    AccountLayoutVersion, ConfigPolicyV2, ConfigPolicyV2Flag, ConfigPolicyV2Flags,
+    MAX_VERIFIERS_PER_AUCTION,
+};
 use ambient_auction_listener::{
     v2_tx::{self, V2TxOptions},
     CLIENT_URL,
@@ -14,10 +17,12 @@ use solana_sdk::{
     rent::Rent,
     signature::{read_keypair_file, Keypair},
     signer::Signer as _,
+    slot_hashes::MAX_ENTRIES as SLOT_HASHES_MAX_ENTRIES,
 };
 use std::path::{Path, PathBuf};
 
 const STANDARD_TIER_CONFIG_INDEX: usize = 2;
+const MAX_SLOT_HISTORY_ENTRIES: u64 = SLOT_HASHES_MAX_ENTRIES as u64;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -58,10 +63,10 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     max_auction_credits_per_update: Option<u64>,
     /// Override the verifier count drawn for each V2 auction
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=MAX_VERIFIERS_PER_AUCTION as i64))]
     v2_verifiers_per_auction: Option<u8>,
     /// Override the verifier quorum required for each V2 auction
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=MAX_VERIFIERS_PER_AUCTION as i64))]
     v2_verifier_quorum: Option<u8>,
     #[command(flatten)]
     tx_options: V2TxOptions,
@@ -140,13 +145,43 @@ fn desired_policy_flags(enable_page_backed_finalize_payout: bool) -> ConfigPolic
     }
 }
 
+fn validate_args(args: &Args) -> Result<()> {
+    if args.test_validator_account_file.is_none() && args.payer_keypair.is_none() {
+        bail!("pass --test-validator-account-file, --payer-keypair, or both");
+    }
+    if args.payer_keypair.is_none() && (args.cluster_rpc.is_some() || !args.tx_options.is_empty()) {
+        bail!(
+            "transaction submission flags (--cluster-rpc, --lookup-table, --compute-unit-limit, --compute-unit-price) require --payer-keypair"
+        );
+    }
+    Ok(())
+}
+
+fn validate_policy(policy: &ConfigPolicyV2) -> Result<()> {
+    let verifiers = usize::from(policy.v2_verifiers_per_auction);
+    if verifiers == 0 || verifiers > MAX_VERIFIERS_PER_AUCTION {
+        bail!("v2_verifiers_per_auction ({verifiers}) must be in 1..={MAX_VERIFIERS_PER_AUCTION}");
+    }
+    if policy.v2_verifier_quorum == 0 || policy.v2_verifier_quorum > policy.v2_verifiers_per_auction
+    {
+        bail!(
+            "v2_verifier_quorum ({}) must be in 1..={}",
+            policy.v2_verifier_quorum,
+            policy.v2_verifiers_per_auction
+        );
+    }
+    policy
+        .validate(AccountLayoutVersion::V4, MAX_SLOT_HISTORY_ENTRIES)
+        .map_err(|err| anyhow!("invalid config policy: {}: {}", err.name(), err.message()))
+}
+
 fn desired_policy(
     initial_admin_authority: Pubkey,
     service_authority: Pubkey,
     enable_page_backed_finalize_payout: bool,
     standard_tier_window_overrides: StandardTierWindowOverrides,
     args: &Args,
-) -> ConfigPolicyV2 {
+) -> Result<ConfigPolicyV2> {
     let mut policy = ConfigPolicyV2::default();
     policy.admin_authorities[0] = initial_admin_authority.to_bytes().into();
     policy.service_authorities[0] = service_authority.to_bytes().into();
@@ -164,7 +199,8 @@ fn desired_policy(
         policy.v2_verifier_quorum = v2_verifier_quorum;
     }
     apply_standard_tier_window_overrides(&mut policy, standard_tier_window_overrides);
-    policy
+    validate_policy(&policy)?;
+    Ok(policy)
 }
 
 fn print_policy_summary(
@@ -248,9 +284,7 @@ async fn initialize_config_policy(
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.test_validator_account_file.is_none() && args.payer_keypair.is_none() {
-        bail!("pass --test-validator-account-file, --payer-keypair, or both");
-    }
+    validate_args(&args)?;
     let standard_tier_window_overrides = standard_tier_window_overrides(&args);
     let policy = desired_policy(
         args.initial_admin_authority,
@@ -258,7 +292,7 @@ fn main() -> Result<()> {
         args.enable_page_backed_finalize_payout,
         standard_tier_window_overrides,
         &args,
-    );
+    )?;
     let policy_pda = ambient_auction_client::sdk::find_config_policy_v2(ambient_auction_client::ID);
 
     print_policy_summary(
@@ -316,7 +350,8 @@ mod tests {
             false,
             StandardTierWindowOverrides::default(),
             &args,
-        );
+        )
+        .expect("default policy should be valid");
 
         assert_eq!(
             policy.admin_authorities[0].inner(),
@@ -353,7 +388,8 @@ mod tests {
             true,
             StandardTierWindowOverrides::default(),
             &args,
-        );
+        )
+        .expect("payout policy should be valid");
 
         assert_eq!(policy.policy_flags.bits(), 48);
         assert!(policy.policy_flags.contains_all(
@@ -390,7 +426,8 @@ mod tests {
                 claim: Some(5),
             },
             &args,
-        );
+        )
+        .expect("window overrides should be valid");
         let windows = standard_tier_windows(&policy);
 
         assert_eq!(windows.settlement, 40);
@@ -426,7 +463,8 @@ mod tests {
             false,
             StandardTierWindowOverrides::default(),
             &args,
-        );
+        )
+        .expect("default policy should be valid");
 
         assert_eq!(policy.minimum_bundle_auction_pairs, 3);
         assert_eq!(policy.max_auction_credits_per_update, 42);
@@ -448,16 +486,227 @@ mod tests {
             &service_authority,
             "--payer-keypair",
             "payer.json",
+            "--cluster-rpc",
+            "http://localhost:8899",
             "--lookup-table",
             &lookup_table,
             "--compute-unit-limit",
             "200000",
             "--compute-unit-price",
             "1000",
+        ])
+        .expect("expected shared v2 tx flags to parse");
+        validate_args(&parsed).expect("tx flags with --payer-keypair should validate");
+    }
+
+    #[test]
+    fn init_config_policy_v2_rejects_verifiers_above_max_in_cli() {
+        let initial_admin_authority = Pubkey::new_unique().to_string();
+        let service_authority = Pubkey::new_unique().to_string();
+
+        assert!(
+            Args::try_parse_from([
+                "init-config-policy-v2",
+                "--initial-admin-authority",
+                &initial_admin_authority,
+                "--service-authority",
+                &service_authority,
+                "--test-validator-account-file",
+                "policy.json",
+                "--v2-verifiers-per-auction",
+                "4",
+            ])
+            .is_err(),
+            "v2_verifiers_per_auction above MAX_VERIFIERS_PER_AUCTION must be rejected"
+        );
+    }
+
+    #[test]
+    fn init_config_policy_v2_rejects_invalid_verifier_quorum_and_cross_field_policy() {
+        let admin = Pubkey::new_unique();
+        let service = Pubkey::new_unique();
+
+        // Overriding verifiers to 1 while leaving quorum at the default of 2 must fail.
+        let implicit_quorum_too_high = Args::parse_from([
+            "init-config-policy-v2",
+            "--initial-admin-authority",
+            &admin.to_string(),
+            "--service-authority",
+            &service.to_string(),
+            "--test-validator-account-file",
+            "policy.json",
+            "--v2-verifiers-per-auction",
+            "1",
         ]);
         assert!(
-            parsed.is_ok(),
-            "expected shared v2 tx flags to parse: {parsed:?}"
+            desired_policy(
+                admin,
+                service,
+                false,
+                StandardTierWindowOverrides::default(),
+                &implicit_quorum_too_high,
+            )
+            .is_err(),
+            "quorum (2) > verifiers (1) must be rejected"
         );
+
+        // Explicit quorum exceeding protocol cap of 2 (even when verifiers == 3) must fail.
+        let quorum_three = Args::parse_from([
+            "init-config-policy-v2",
+            "--initial-admin-authority",
+            &admin.to_string(),
+            "--service-authority",
+            &service.to_string(),
+            "--test-validator-account-file",
+            "policy.json",
+            "--v2-verifiers-per-auction",
+            "3",
+            "--v2-verifier-quorum",
+            "3",
+        ]);
+        assert!(
+            desired_policy(
+                admin,
+                service,
+                false,
+                StandardTierWindowOverrides::default(),
+                &quorum_three,
+            )
+            .is_err(),
+            "quorum 3 must be rejected by ConfigPolicyV2::validate"
+        );
+
+        // Admin and service authorities must be distinct.
+        let valid_args = Args::parse_from([
+            "init-config-policy-v2",
+            "--initial-admin-authority",
+            &admin.to_string(),
+            "--service-authority",
+            &admin.to_string(),
+            "--test-validator-account-file",
+            "policy.json",
+        ]);
+        assert!(
+            desired_policy(
+                admin,
+                admin,
+                false,
+                StandardTierWindowOverrides::default(),
+                &valid_args,
+            )
+            .is_err(),
+            "identical admin and service authority must be rejected"
+        );
+
+        // Settlement + result window exceeding SlotHashes::MAX_ENTRIES (512) must fail.
+        let valid_args = Args::parse_from([
+            "init-config-policy-v2",
+            "--initial-admin-authority",
+            &admin.to_string(),
+            "--service-authority",
+            &service.to_string(),
+            "--test-validator-account-file",
+            "policy.json",
+        ]);
+        assert!(
+            desired_policy(
+                admin,
+                service,
+                false,
+                StandardTierWindowOverrides {
+                    settlement: Some(300),
+                    result: Some(300),
+                    verification: None,
+                    claim: None,
+                },
+                &valid_args,
+            )
+            .is_err(),
+            "settlement + result window above 512 slots must be rejected"
+        );
+    }
+
+    #[test]
+    fn init_config_policy_v2_rejects_tx_flags_without_payer_keypair() {
+        let admin = Pubkey::new_unique().to_string();
+        let service = Pubkey::new_unique().to_string();
+        let lookup_table = Pubkey::new_unique().to_string();
+
+        let cases: [(&str, Vec<&str>); 5] = [
+            (
+                "missing output and payer",
+                vec![
+                    "init-config-policy-v2",
+                    "--initial-admin-authority",
+                    &admin,
+                    "--service-authority",
+                    &service,
+                ],
+            ),
+            (
+                "--cluster-rpc without --payer-keypair",
+                vec![
+                    "init-config-policy-v2",
+                    "--initial-admin-authority",
+                    &admin,
+                    "--service-authority",
+                    &service,
+                    "--test-validator-account-file",
+                    "policy.json",
+                    "--cluster-rpc",
+                    "http://localhost:8899",
+                ],
+            ),
+            (
+                "--lookup-table without --payer-keypair",
+                vec![
+                    "init-config-policy-v2",
+                    "--initial-admin-authority",
+                    &admin,
+                    "--service-authority",
+                    &service,
+                    "--test-validator-account-file",
+                    "policy.json",
+                    "--lookup-table",
+                    &lookup_table,
+                ],
+            ),
+            (
+                "--compute-unit-limit without --payer-keypair",
+                vec![
+                    "init-config-policy-v2",
+                    "--initial-admin-authority",
+                    &admin,
+                    "--service-authority",
+                    &service,
+                    "--test-validator-account-file",
+                    "policy.json",
+                    "--compute-unit-limit",
+                    "200000",
+                ],
+            ),
+            (
+                "--compute-unit-price without --payer-keypair",
+                vec![
+                    "init-config-policy-v2",
+                    "--initial-admin-authority",
+                    &admin,
+                    "--service-authority",
+                    &service,
+                    "--test-validator-account-file",
+                    "policy.json",
+                    "--compute-unit-price",
+                    "1000",
+                ],
+            ),
+        ];
+
+        for (label, argv) in cases {
+            let parsed = Args::parse_from(argv);
+            assert!(
+                validate_args(&parsed).is_err(),
+                "expected validate_args to reject case: {label}"
+            );
+        }
     }
 }
