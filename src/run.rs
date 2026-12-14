@@ -1,4 +1,3 @@
-use ambient_auction_api::{Auction, Bid, BidStatus, JobRequest, RequestBundle, RequestTier};
 use axum::http::HeaderMap;
 use futures_util::StreamExt as _;
 use futures_util::{stream::BoxStream, Stream};
@@ -9,7 +8,6 @@ use solana_sdk::pubkey::ParsePubkeyError;
 use solana_sdk::{message::CompileError, pubkey::Pubkey, signer::SignerError};
 use std::collections::HashMap;
 use std::error::Error as _;
-use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -284,9 +282,9 @@ pub enum Error {
     #[error("An Internal error ocurred: {0}")]
     Internal(String),
     #[error("Solana RPC Client error: {0}")]
-    RPC(#[from] ClientError),
+    RPC(#[source] Box<ClientError>),
     #[error("Pubsub client error: {0}")]
-    Pubsub(#[from] PubsubClientError),
+    Pubsub(#[source] Box<PubsubClientError>),
     #[error("I/O Error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Got unexpected account bytes.")]
@@ -311,7 +309,7 @@ pub enum Error {
     #[error("The input prompt was either empty or malformed")]
     InvalidInput,
     #[error("Event source connection error: {0}")]
-    EventSource(#[from] reqwest_eventsource::Error),
+    EventSource(#[source] Box<reqwest_eventsource::Error>),
     #[error("BUG: JSON encoder/decoder error, there's a malformed request: {0}")]
     JsonEncode(#[from] serde_json::Error),
     #[error("There were no bidders for this auction. Please try again.")]
@@ -320,8 +318,6 @@ pub enum Error {
     BundleSaturated,
     #[error("BUG: Account data bytes mismatch: {0}")]
     Bytemuck(bytemuck::PodCastError),
-    #[error("Auction Listener Error: {0}")]
-    AuctionListener(#[from] crate::error::Error),
     #[error("Error encrypting inference")]
     InferenceEncryption,
     #[error("Failed to send inference response")]
@@ -338,6 +334,24 @@ pub enum Error {
     AuctionFailed,
     #[error("Auction status receiver dropped")]
     AuctionErrorChannel,
+}
+
+impl From<ClientError> for Error {
+    fn from(value: ClientError) -> Self {
+        Self::RPC(Box::new(value))
+    }
+}
+
+impl From<PubsubClientError> for Error {
+    fn from(value: PubsubClientError) -> Self {
+        Self::Pubsub(Box::new(value))
+    }
+}
+
+impl From<reqwest_eventsource::Error> for Error {
+    fn from(value: reqwest_eventsource::Error) -> Self {
+        Self::EventSource(Box::new(value))
+    }
 }
 
 impl From<bytemuck::PodCastError> for Error {
@@ -496,11 +510,6 @@ pub struct Usage {
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(untagged)]
 pub enum StreamingResponse {
-    Lifecycle {
-        object: String,
-        #[serde(flatten)]
-        event: Box<LifecycleEvent>,
-    },
     Content {
         id: String,
         object: String,
@@ -515,52 +524,6 @@ pub enum StreamingResponse {
     Verification {
         verified: bool,
     },
-}
-
-impl StreamingResponse {
-    pub fn lifecycle(event: LifecycleEvent) -> Self {
-        Self::Lifecycle {
-            object: "ambient.lifecycle".to_owned(),
-            event: Box::new(event),
-        }
-    }
-}
-
-/// Stripped down version of the `Bid` struct that can be
-/// shown to end users.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct BidInfo {
-    authority: Pubkey,
-    auction: Pubkey,
-    price_hash: Pubkey,
-    price_per_output_token: Option<NonZeroU64>,
-    status: BidStatus,
-    public_key: [u8; 32],
-}
-
-impl From<Bid> for BidInfo {
-    fn from(bid: Bid) -> Self {
-        BidInfo {
-            authority: bid.authority.inner().into(),
-            auction: bid.auction.inner().into(),
-            price_hash: bid.price_hash.into(),
-            price_per_output_token: bid.price_per_output_token,
-            status: bid.status,
-            public_key: bid.public_key,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-#[serde(tag = "type", content = "content", rename_all = "camelCase")]
-pub enum LifecycleEvent {
-    JobRequested(Box<JobRequest>),
-    Bundled(RequestBundle),
-    AuctionStarted(Auction),
-    Bid(BidInfo),
-    WinningBid(BidInfo),
-    AuctionEnded(Auction),
-    RequestForwarded(IpAddr, u16),
 }
 
 /// Wrapper for serializing and deserializing Pubkey's as strings.
@@ -657,20 +620,6 @@ pub struct SyncResponse {
 pub enum InferenceResponse<'a> {
     Sync(Box<SyncResponse>),
     Stream(BoxStream<'a, Result<StreamingResponse, Error>>),
-}
-
-/// Results from running an auction.
-pub struct RunAuction {
-    pub inference_request: InferenceRequest,
-    pub bundle: Pubkey,
-    pub data_ip: IpAddr,
-    pub data_port: u16,
-    pub encryption_publickey: [u8; 32],
-    pub job_request_id: Pubkey,
-    pub winning_bidder: Pubkey,
-    pub winning_bid_price: Option<u64>,
-    pub context_length_tier: RequestTier,
-    pub expiry_duration_tier: RequestTier,
 }
 
 pub fn tracing_headers() -> HeaderMap {
@@ -782,7 +731,7 @@ pub async fn stream_completion(
     Ok(es.filter_map(async move |event| match event {
         Ok(Event::Open) => None,
         Ok(Event::Message(event)) => {
-            log::trace!("Event data: {}", &event.data);
+            log::trace!("Event data: {}", event.data);
             if event.data == "[DONE]" {
                 tracing::info!("Received end of stream.");
 
