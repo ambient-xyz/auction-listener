@@ -509,7 +509,7 @@ async fn main() -> Result<()> {
 
     if let Some(ix) = patch.instruction {
         let sig = v2_tx::send_and_confirm_v2_instructions(
-            &client,
+            client,
             &authority,
             std::slice::from_ref(&ix),
             &cli.tx_options,

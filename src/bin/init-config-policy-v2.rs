@@ -215,7 +215,7 @@ fn write_test_validator_account_file(
 }
 
 async fn initialize_config_policy(
-    client: &RpcClient,
+    client: RpcClient,
     payer: &Keypair,
     initial_admin_authority: Pubkey,
     service_authority: Pubkey,
@@ -282,7 +282,7 @@ fn main() -> Result<()> {
             .enable_all()
             .build()?
             .block_on(initialize_config_policy(
-                &rpc,
+                rpc,
                 &payer,
                 args.initial_admin_authority,
                 args.service_authority,
