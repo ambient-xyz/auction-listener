@@ -1,23 +1,17 @@
-//! Shared v0 transaction compilation, lookup-table resolution, and error decoding for V2 admin CLIs.
+//! Shared v0 transaction options and lookup-table validation for V2 admin CLIs.
 
-use ambient_auction_client::{
-    sdk::decode_transaction_error_with_instructions,
-    tx_sender::prepend_compute_budget_instructions, ComputeBudgetConfig, TxSendConfig, TxSender,
-};
+use ambient_auction_client::{ComputeBudgetConfig, TxSendConfig, TxSender};
 use anyhow::{anyhow, bail, Context as _, Result};
 use clap::Args;
-use solana_client::{client_error::ClientError, nonblocking::rpc_client::RpcClient};
+use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::{
     account::Account,
     address_lookup_table::{program as lookup_table_program, state::AddressLookupTable},
     commitment_config::CommitmentConfig,
-    hash::Hash,
     instruction::Instruction,
-    message::{v0::Message, AddressLookupTableAccount, VersionedMessage},
+    message::AddressLookupTableAccount,
     pubkey::Pubkey,
     signature::{Keypair, Signature},
-    signer::Signer as _,
-    transaction::VersionedTransaction,
 };
 
 /// Maximum Solana transaction compute unit limit.
@@ -160,51 +154,6 @@ pub async fn resolve_lookup_tables(
     Ok(resolved)
 }
 
-/// Prepends missing compute-budget instructions, compiles a v0 message, and signs the transaction.
-///
-/// # Errors
-///
-/// Returns an error if transaction options are invalid or v0 message compilation or signing fails.
-pub fn compile_v2_transaction(
-    payer: &Keypair,
-    instructions: &[Instruction],
-    lookup_tables: &[AddressLookupTableAccount],
-    recent_blockhash: Hash,
-    options: &V2TxOptions,
-) -> Result<(Vec<Instruction>, VersionedTransaction)> {
-    options.validate()?;
-    let (compiled_instructions, _) =
-        prepend_compute_budget_instructions(instructions, options.compute_budget_config());
-    let message = Message::try_compile(
-        &payer.pubkey(),
-        &compiled_instructions,
-        lookup_tables,
-        recent_blockhash,
-    )
-    .context("failed to compile v0 transaction message")?;
-    let tx = VersionedTransaction::try_new(VersionedMessage::V0(message), &[payer])
-        .context("failed to sign v0 transaction")?;
-    Ok((compiled_instructions, tx))
-}
-
-/// Formats a Solana RPC [`ClientError`], decoding auction custom instruction failures into
-/// human-readable `AuctionError` names and messages without misattributing non-auction or
-/// out-of-bounds instruction errors.
-#[must_use]
-pub fn format_v2_client_error(error: ClientError, instructions: &[Instruction]) -> anyhow::Error {
-    if let Some(tx_error) = error.get_transaction_error() {
-        let decoded = decode_transaction_error_with_instructions(
-            tx_error,
-            instructions,
-            ambient_auction_client::ID,
-        );
-        if decoded.auction_program_error().is_some() {
-            return anyhow::Error::new(error).context(decoded.to_string());
-        }
-    }
-    anyhow::Error::new(error)
-}
-
 /// Resolves active lookup tables, compiles a v0 transaction with optional compute-budget
 /// instructions, submits and confirms it via [`TxSender`], and decodes auction program failures.
 ///
@@ -236,17 +185,23 @@ mod tests {
     use ambient_auction_api::error::AuctionError;
     use clap::Parser;
     use solana_client::{
-        client_error::ClientErrorKind,
+        client_error::{ClientError, ClientErrorKind},
         rpc_request::{RpcError, RpcResponseErrorData},
         rpc_response::RpcSimulateTransactionResult,
     };
     use solana_sdk::{
         address_lookup_table::state::LookupTableMeta,
         compute_budget::ComputeBudgetInstruction,
+        hash::Hash,
         instruction::{AccountMeta, InstructionError},
-        transaction::TransactionError,
+        message::VersionedMessage,
+        transaction::{TransactionError, VersionedTransaction},
     };
-    use std::borrow::Cow;
+    use std::{
+        borrow::Cow,
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
 
     #[derive(Parser, Debug)]
     struct TestCli {
@@ -284,83 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn compile_v2_transaction_prepends_compute_budget_instructions_when_requested() {
-        let payer = Keypair::new();
-        let target_account = Pubkey::new_unique();
-        let auction_ix = sample_auction_instruction(target_account);
-        let options = V2TxOptions {
-            lookup_tables: Vec::new(),
-            compute_unit_limit: Some(300_000),
-            compute_unit_price: Some(5_000),
-        };
-
-        let (compiled_ixs, tx) = compile_v2_transaction(
-            &payer,
-            std::slice::from_ref(&auction_ix),
-            &[],
-            Hash::new_unique(),
-            &options,
-        )
-        .expect("transaction should compile");
-
-        assert_eq!(
-            compiled_ixs,
-            vec![
-                ComputeBudgetInstruction::set_compute_unit_limit(300_000),
-                ComputeBudgetInstruction::set_compute_unit_price(5_000),
-                auction_ix,
-            ]
-        );
-        let VersionedMessage::V0(message) = &tx.message else {
-            panic!("expected v0 message");
-        };
-        assert_eq!(message.instructions.len(), 3);
-    }
-
-    #[test]
-    fn decode_lookup_table_and_compile_v2_transaction_resolves_addresses_into_v0_lookups() {
-        let payer = Keypair::new();
-        let lut_key = Pubkey::new_unique();
-        let looked_up_account = Pubkey::new_unique();
-        let serialized_lut = AddressLookupTable {
-            meta: LookupTableMeta::default(),
-            addresses: Cow::Owned(vec![looked_up_account]),
-        }
-        .serialize_for_tests()
-        .expect("lookup table should serialize");
-        let raw_account = Account {
-            lamports: 1_000_000,
-            data: serialized_lut,
-            owner: lookup_table_program::id(),
-            executable: false,
-            rent_epoch: 0,
-        };
-
-        let decoded_lut =
-            decode_lookup_table_account(lut_key, &raw_account).expect("lookup table should decode");
-        assert_eq!(decoded_lut.key, lut_key);
-        assert_eq!(decoded_lut.addresses, vec![looked_up_account]);
-
-        let auction_ix = sample_auction_instruction(looked_up_account);
-        let (_, tx) = compile_v2_transaction(
-            &payer,
-            &[auction_ix],
-            &[decoded_lut],
-            Hash::new_unique(),
-            &V2TxOptions::default(),
-        )
-        .expect("v0 transaction with lookup table should compile");
-
-        let VersionedMessage::V0(message) = &tx.message else {
-            panic!("expected v0 message");
-        };
-        assert_eq!(message.address_table_lookups.len(), 1);
-        assert_eq!(message.address_table_lookups[0].account_key, lut_key);
-        assert_eq!(message.address_table_lookups[0].readonly_indexes, vec![0]);
-        assert!(!message.account_keys.contains(&looked_up_account));
-    }
-
-    #[test]
     fn decode_lookup_table_account_rejects_wrong_owner() {
         let wrong_owner_account = Account {
             lamports: 1_000_000,
@@ -375,109 +253,6 @@ mod tests {
         assert!(
             err.to_string().contains("owner mismatch"),
             "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn format_v2_client_error_decodes_custom_auction_error_from_preflight_with_compute_budget_prefix(
-    ) {
-        let auction_ix = sample_auction_instruction(Pubkey::new_unique());
-        let instructions = vec![
-            ComputeBudgetInstruction::set_compute_unit_limit(200_000),
-            auction_ix,
-        ];
-        let preflight_error =
-            ClientError::from(ClientErrorKind::RpcError(RpcError::RpcResponseError {
-                code: -32002,
-                message: "Transaction simulation failed".to_string(),
-                data: RpcResponseErrorData::SendTransactionPreflightFailure(
-                    RpcSimulateTransactionResult {
-                        err: Some(TransactionError::InstructionError(
-                            1,
-                            InstructionError::Custom(
-                                AuctionError::VerificationDisputeWindowClosed.code(),
-                            ),
-                        )),
-                        logs: Some(vec!["Program failed".to_string()]),
-                        accounts: None,
-                        units_consumed: Some(12_345),
-                        return_data: None,
-                        inner_instructions: None,
-                        replacement_blockhash: None,
-                        loaded_accounts_data_size: None,
-                    },
-                ),
-            }));
-
-        let formatted = format_v2_client_error(preflight_error, &instructions);
-        let display = formatted.to_string();
-        assert!(
-            display.contains("VerificationDisputeWindowClosed"),
-            "missing AuctionError name in: {display}"
-        );
-        assert!(
-            display.contains(AuctionError::VerificationDisputeWindowClosed.message()),
-            "missing AuctionError message in: {display}"
-        );
-    }
-
-    #[test]
-    fn format_v2_client_error_decodes_confirmed_transaction_custom_auction_error() {
-        let auction_ix = sample_auction_instruction(Pubkey::new_unique());
-        let tx_error = ClientError::from(ClientErrorKind::TransactionError(
-            TransactionError::InstructionError(
-                0,
-                InstructionError::Custom(AuctionError::UnauthorizedConfigPolicyAuthority.code()),
-            ),
-        ));
-
-        let formatted = format_v2_client_error(tx_error, &[auction_ix]);
-        let display = formatted.to_string();
-        assert!(
-            display.contains("UnauthorizedConfigPolicyAuthority"),
-            "missing AuctionError name in: {display}"
-        );
-        assert!(
-            display.contains(AuctionError::UnauthorizedConfigPolicyAuthority.message()),
-            "missing AuctionError message in: {display}"
-        );
-    }
-
-    #[test]
-    fn format_v2_client_error_does_not_mislabel_non_auction_custom_errors() {
-        let non_auction_ix = ComputeBudgetInstruction::set_compute_unit_limit(200_000);
-        let auction_ix = sample_auction_instruction(Pubkey::new_unique());
-        let instructions = vec![non_auction_ix, auction_ix];
-        let tx_error = ClientError::from(ClientErrorKind::TransactionError(
-            TransactionError::InstructionError(
-                0,
-                InstructionError::Custom(AuctionError::UnauthorizedConfigPolicyAuthority.code()),
-            ),
-        ));
-
-        let formatted = format_v2_client_error(tx_error, &instructions);
-        let display = formatted.to_string();
-        assert!(
-            !display.contains("UnauthorizedConfigPolicyAuthority"),
-            "non-auction instruction custom error was misdecoded as AuctionError: {display}"
-        );
-    }
-
-    #[test]
-    fn format_v2_client_error_does_not_mislabel_out_of_bounds_instruction_index() {
-        let auction_ix = sample_auction_instruction(Pubkey::new_unique());
-        let tx_error = ClientError::from(ClientErrorKind::TransactionError(
-            TransactionError::InstructionError(
-                5,
-                InstructionError::Custom(AuctionError::UnauthorizedConfigPolicyAuthority.code()),
-            ),
-        ));
-
-        let formatted = format_v2_client_error(tx_error, &[auction_ix]);
-        let display = formatted.to_string();
-        assert!(
-            !display.contains("UnauthorizedConfigPolicyAuthority"),
-            "out-of-bounds instruction custom error was misdecoded as AuctionError: {display}"
         );
     }
 
@@ -533,91 +308,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compile_v2_transaction_skips_duplicate_compute_budget_instructions() {
-        let payer = Keypair::new();
-        let existing_limit = ComputeBudgetInstruction::set_compute_unit_limit(150_000);
-        let existing_price = ComputeBudgetInstruction::set_compute_unit_price(2_500);
-        let auction_ix = sample_auction_instruction(Pubkey::new_unique());
-        let options = V2TxOptions {
-            lookup_tables: Vec::new(),
-            compute_unit_limit: Some(300_000),
-            compute_unit_price: Some(5_000),
-        };
-
-        let (compiled_ixs, _) = compile_v2_transaction(
-            &payer,
-            &[existing_limit.clone(), auction_ix.clone()],
-            &[],
-            Hash::new_unique(),
-            &options,
-        )
-        .expect("transaction should compile");
-        assert_eq!(
-            compiled_ixs,
-            vec![
-                ComputeBudgetInstruction::set_compute_unit_price(5_000),
-                existing_limit.clone(),
-                auction_ix.clone(),
-            ]
-        );
-
-        let (compiled_ixs, _) = compile_v2_transaction(
-            &payer,
-            &[existing_price.clone(), auction_ix.clone()],
-            &[],
-            Hash::new_unique(),
-            &options,
-        )
-        .expect("transaction should compile");
-        assert_eq!(
-            compiled_ixs,
-            vec![
-                ComputeBudgetInstruction::set_compute_unit_limit(300_000),
-                existing_price.clone(),
-                auction_ix.clone(),
-            ]
-        );
-
-        let (compiled_ixs, _) = compile_v2_transaction(
-            &payer,
-            &[
-                existing_limit.clone(),
-                existing_price.clone(),
-                auction_ix.clone(),
-            ],
-            &[],
-            Hash::new_unique(),
-            &options,
-        )
-        .expect("transaction should compile");
-        assert_eq!(
-            compiled_ixs,
-            vec![existing_limit, existing_price, auction_ix]
-        );
-    }
-
+    #[derive(Default)]
     struct MockRpcState {
-        accounts: std::sync::Mutex<std::collections::HashMap<Pubkey, Account>>,
-        get_multiple_accounts_batch_sizes: std::sync::Mutex<Vec<usize>>,
-        truncate_next_multiple_accounts: std::sync::Mutex<Option<usize>>,
-        preflight_error: std::sync::Mutex<Option<TransactionError>>,
-        sent_tx_count: std::sync::atomic::AtomicUsize,
-        last_sent_signature: std::sync::Mutex<Option<Signature>>,
-        blockhash: Hash,
+        accounts: Mutex<HashMap<Pubkey, Account>>,
+        get_multiple_accounts_batch_sizes: Mutex<Vec<usize>>,
+        truncate_next_multiple_accounts: Mutex<Option<usize>>,
+        preflight_error: Mutex<Option<TransactionError>>,
+        confirmed_error: Mutex<Option<TransactionError>>,
+        sent_transaction: Mutex<Option<VersionedTransaction>>,
     }
 
     impl MockRpcState {
-        fn new() -> Self {
-            Self {
-                accounts: std::sync::Mutex::new(std::collections::HashMap::new()),
-                get_multiple_accounts_batch_sizes: std::sync::Mutex::new(Vec::new()),
-                truncate_next_multiple_accounts: std::sync::Mutex::new(None),
-                preflight_error: std::sync::Mutex::new(None),
-                sent_tx_count: std::sync::atomic::AtomicUsize::new(0),
-                last_sent_signature: std::sync::Mutex::new(None),
-                blockhash: Hash::new_from_array([0x42; 32]),
-            }
+        fn client(self: &Arc<Self>) -> RpcClient {
+            RpcClient::new_sender(
+                MockRpcSender(Arc::clone(self)),
+                solana_client::rpc_client::RpcClientConfig::with_commitment(
+                    CommitmentConfig::confirmed(),
+                ),
+            )
         }
 
         fn insert_active_lookup_table(&self, key: Pubkey, addresses: Vec<Pubkey>) {
@@ -667,7 +375,7 @@ mod tests {
         }
     }
 
-    struct MockRpcSender(std::sync::Arc<MockRpcState>);
+    struct MockRpcSender(Arc<MockRpcState>);
 
     impl solana_client::rpc_sender::RpcSender for MockRpcSender {
         fn send<'life0, 'async_trait>(
@@ -747,15 +455,19 @@ mod tests {
                         Ok(serde_json::json!(RpcResponse {
                             context,
                             value: RpcBlockhash {
-                                blockhash: self.0.blockhash.to_string(),
+                                blockhash: Hash::new_from_array([0x42; 32]).to_string(),
                                 last_valid_block_height: 500,
                             },
                         }))
                     }
                     solana_client::rpc_request::RpcRequest::SendTransaction => {
-                        self.0
-                            .sent_tx_count
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let raw_tx = BASE64_STANDARD
+                            .decode(params[0].as_str().expect("base64 transaction"))
+                            .expect("valid base64 transaction");
+                        let tx: VersionedTransaction =
+                            bincode::deserialize(&raw_tx).expect("signed transaction");
+                        let signature = tx.signatures[0];
+                        *self.0.sent_transaction.lock().expect("lock poisoned") = Some(tx);
                         if let Some(tx_err) =
                             self.0.preflight_error.lock().expect("lock poisoned").take()
                         {
@@ -778,24 +490,18 @@ mod tests {
                                 },
                             )));
                         }
-                        let raw_tx = BASE64_STANDARD
-                            .decode(params[0].as_str().expect("base64 transaction"))
-                            .expect("valid base64 transaction");
-                        assert_eq!(raw_tx[0], 1, "expected single-signature transaction");
-                        let signature =
-                            Signature::try_from(&raw_tx[1..65]).expect("64-byte signature");
-                        *self.0.last_sent_signature.lock().expect("lock poisoned") =
-                            Some(signature);
                         Ok(serde_json::json!(signature.to_string()))
                     }
                     solana_client::rpc_request::RpcRequest::GetSignatureStatuses => {
+                        let error = self.0.confirmed_error.lock().expect("lock poisoned").take();
+                        let status = error.as_ref().map_or(Ok(()), Err);
                         Ok(serde_json::json!(RpcResponse {
                             context,
                             value: vec![serde_json::json!({
                                 "slot": 100,
                                 "confirmations": 1,
-                                "status": { "Ok": null },
-                                "err": null,
+                                "status": status,
+                                "err": error,
                                 "confirmationStatus": "confirmed"
                             })],
                         }))
@@ -816,7 +522,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_lookup_tables_chunks_requests_by_100_and_deduplicates() {
-        let state = std::sync::Arc::new(MockRpcState::new());
+        let state = Arc::new(MockRpcState::default());
         let mut keys = Vec::with_capacity(106);
         for _ in 0..105 {
             let key = Pubkey::new_unique();
@@ -826,13 +532,7 @@ mod tests {
         // Duplicate an earlier key to verify deduplication preserves first-seen order.
         keys.push(keys[0]);
 
-        let client = RpcClient::new_sender(
-            MockRpcSender(std::sync::Arc::clone(&state)),
-            solana_client::rpc_client::RpcClientConfig::with_commitment(
-                CommitmentConfig::confirmed(),
-            ),
-        );
-        let resolved = resolve_lookup_tables(&client, &keys)
+        let resolved = resolve_lookup_tables(&state.client(), &keys)
             .await
             .expect("lookup tables should resolve across chunks");
 
@@ -850,7 +550,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_lookup_tables_rejects_short_rpc_response() {
-        let state = std::sync::Arc::new(MockRpcState::new());
+        let state = Arc::new(MockRpcState::default());
         let key_a = Pubkey::new_unique();
         let key_b = Pubkey::new_unique();
         state.insert_active_lookup_table(key_a, vec![Pubkey::new_unique()]);
@@ -860,13 +560,7 @@ mod tests {
             .lock()
             .expect("lock poisoned") = Some(1);
 
-        let client = RpcClient::new_sender(
-            MockRpcSender(std::sync::Arc::clone(&state)),
-            solana_client::rpc_client::RpcClientConfig::with_commitment(
-                CommitmentConfig::confirmed(),
-            ),
-        );
-        let err = resolve_lookup_tables(&client, &[key_a, key_b])
+        let err = resolve_lookup_tables(&state.client(), &[key_a, key_b])
             .await
             .expect_err("short RPC reply must fail");
         assert!(
@@ -876,18 +570,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_and_confirm_v2_instructions_confirms_via_tx_sender_without_refetching_luts() {
-        let state = std::sync::Arc::new(MockRpcState::new());
+    async fn send_uses_compute_options_once_and_reuses_the_resolved_lookup_table() {
         let lut_key = Pubkey::new_unique();
         let looked_up = Pubkey::new_unique();
-        state.insert_active_lookup_table(lut_key, vec![looked_up]);
-
-        let client = RpcClient::new_sender(
-            MockRpcSender(std::sync::Arc::clone(&state)),
-            solana_client::rpc_client::RpcClientConfig::with_commitment(
-                CommitmentConfig::confirmed(),
-            ),
-        );
         let payer = Keypair::new();
         let ix = sample_auction_instruction(looked_up);
         let options = V2TxOptions {
@@ -896,35 +581,56 @@ mod tests {
             compute_unit_price: Some(1_000),
         };
 
-        let signature = send_and_confirm_v2_instructions(client, &payer, &[ix], &options)
-            .await
-            .expect("transaction should confirm");
-        assert_eq!(
-            Some(signature),
-            *state.last_sent_signature.lock().expect("lock poisoned")
-        );
-        assert_eq!(
-            *state
-                .get_multiple_accounts_batch_sizes
-                .lock()
-                .expect("lock poisoned"),
-            vec![1],
-            "lookup table must be fetched once and reused by TxSender"
-        );
+        let limit = ComputeBudgetInstruction::set_compute_unit_limit(200_000);
+        let price = ComputeBudgetInstruction::set_compute_unit_price(1_000);
+        let existing_limit = ComputeBudgetInstruction::set_compute_unit_limit(150_000);
+
+        for (instructions, expected_budget) in [
+            (vec![ix.clone()], [limit, price.clone()]),
+            (
+                vec![existing_limit.clone(), ix.clone()],
+                [price, existing_limit],
+            ),
+        ] {
+            let state = Arc::new(MockRpcState::default());
+            state.insert_active_lookup_table(lut_key, vec![looked_up]);
+            let signature =
+                send_and_confirm_v2_instructions(state.client(), &payer, &instructions, &options)
+                    .await
+                    .expect("transaction should confirm");
+            let tx = state.sent_transaction.lock().unwrap().take().unwrap();
+            assert_eq!(tx.signatures, [signature]);
+            tx.verify_and_hash_message().expect("valid signature");
+            let VersionedMessage::V0(message) = tx.message else {
+                panic!("expected v0 message");
+            };
+
+            assert_eq!(
+                *state.get_multiple_accounts_batch_sizes.lock().unwrap(),
+                [1]
+            );
+            assert_eq!(message.address_table_lookups.len(), 1);
+            assert_eq!(message.address_table_lookups[0].account_key, lut_key);
+            assert_eq!(message.address_table_lookups[0].readonly_indexes, [0]);
+            assert!(!message.account_keys.contains(&looked_up));
+            assert_eq!(message.instructions.len(), 3);
+            let expected = expected_budget.iter().chain([&ix]);
+            for (compiled, instruction) in message.instructions.iter().zip(expected) {
+                assert_eq!(
+                    message.account_keys[usize::from(compiled.program_id_index)],
+                    instruction.program_id
+                );
+                assert_eq!(compiled.data, instruction.data);
+            }
+        }
     }
 
     #[tokio::test]
     async fn send_and_confirm_v2_instructions_rejects_deactivated_lut_before_sending() {
-        let state = std::sync::Arc::new(MockRpcState::new());
+        let state = Arc::new(MockRpcState::default());
         let lut_key = Pubkey::new_unique();
         state.insert_deactivated_lookup_table(lut_key, 99, vec![Pubkey::new_unique()]);
 
-        let client = RpcClient::new_sender(
-            MockRpcSender(std::sync::Arc::clone(&state)),
-            solana_client::rpc_client::RpcClientConfig::with_commitment(
-                CommitmentConfig::confirmed(),
-            ),
-        );
         let payer = Keypair::new();
         let ix = sample_auction_instruction(Pubkey::new_unique());
         let options = V2TxOptions {
@@ -933,72 +639,51 @@ mod tests {
             compute_unit_price: None,
         };
 
-        let err = send_and_confirm_v2_instructions(client, &payer, &[ix], &options)
+        let err = send_and_confirm_v2_instructions(state.client(), &payer, &[ix], &options)
             .await
             .expect_err("deactivated lookup table must be rejected");
         assert!(err.to_string().contains("deactivated"), "got: {err}");
-        assert_eq!(
-            state
-                .sent_tx_count
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
+        assert!(state.sent_transaction.lock().unwrap().is_none());
     }
 
     #[tokio::test]
-    async fn send_and_confirm_v2_instructions_decodes_preflight_auction_error_and_guards_oob_index()
-    {
+    async fn send_decodes_only_auction_errors_during_preflight_and_confirmation() {
         let payer = Keypair::new();
-        let ix = sample_auction_instruction(Pubkey::new_unique());
+        let instructions = [sample_auction_instruction(Pubkey::new_unique())];
         let options = V2TxOptions {
-            lookup_tables: Vec::new(),
             compute_unit_limit: Some(200_000),
-            compute_unit_price: None,
+            ..V2TxOptions::default()
         };
+        let auction_error = AuctionError::VerificationDisputeWindowClosed;
 
-        // Auction instruction is at index 1 after the prepended compute-unit limit.
-        let state = std::sync::Arc::new(MockRpcState::new());
-        *state.preflight_error.lock().expect("lock poisoned") =
-            Some(TransactionError::InstructionError(
-                1,
-                InstructionError::Custom(AuctionError::VerificationDisputeWindowClosed.code()),
-            ));
-        let client = RpcClient::new_sender(
-            MockRpcSender(std::sync::Arc::clone(&state)),
-            solana_client::rpc_client::RpcClientConfig::with_commitment(
-                CommitmentConfig::confirmed(),
-            ),
-        );
-        let err =
-            send_and_confirm_v2_instructions(client, &payer, std::slice::from_ref(&ix), &options)
+        // The limit is at index 0, the auction instruction at 1, and 9 is out of bounds.
+        for index in [0, 1, 9] {
+            let state = Arc::new(MockRpcState::default());
+            for failure in [&state.preflight_error, &state.confirmed_error] {
+                *failure.lock().unwrap() = Some(TransactionError::InstructionError(
+                    index,
+                    InstructionError::Custom(auction_error.code()),
+                ));
+                let error = send_and_confirm_v2_instructions(
+                    state.client(),
+                    &payer,
+                    &instructions,
+                    &options,
+                )
                 .await
-                .expect_err("preflight auction error should fail");
-        assert!(
-            err.to_string().contains("VerificationDisputeWindowClosed"),
-            "expected decoded auction error, got: {err}"
-        );
-
-        // Out-of-bounds instruction index must not be mislabeled as an AuctionError.
-        let oob_state = std::sync::Arc::new(MockRpcState::new());
-        *oob_state.preflight_error.lock().expect("lock poisoned") =
-            Some(TransactionError::InstructionError(
-                9,
-                InstructionError::Custom(AuctionError::UnauthorizedConfigPolicyAuthority.code()),
-            ));
-        let oob_client = RpcClient::new_sender(
-            MockRpcSender(std::sync::Arc::clone(&oob_state)),
-            solana_client::rpc_client::RpcClientConfig::with_commitment(
-                CommitmentConfig::confirmed(),
-            ),
-        );
-        let oob_err = send_and_confirm_v2_instructions(oob_client, &payer, &[ix], &options)
-            .await
-            .expect_err("out-of-bounds preflight error should fail");
-        assert!(
-            !oob_err
-                .to_string()
-                .contains("UnauthorizedConfigPolicyAuthority"),
-            "out-of-bounds error was mislabeled: {oob_err}"
-        );
+                .expect_err("instruction should fail")
+                .to_string();
+                assert_eq!(
+                    error.contains("VerificationDisputeWindowClosed"),
+                    index == 1,
+                    "{error}"
+                );
+                assert_eq!(
+                    error.contains(auction_error.message()),
+                    index == 1,
+                    "{error}"
+                );
+            }
+        }
     }
 }
