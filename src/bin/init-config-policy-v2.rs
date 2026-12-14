@@ -183,6 +183,9 @@ fn desired_policy(
     standard_tier_window_overrides: StandardTierWindowOverrides,
     args: &Args,
 ) -> Result<ConfigPolicyV2> {
+    if initial_admin_authority == Pubkey::default() || service_authority == Pubkey::default() {
+        bail!("--initial-admin-authority and --service-authority must both be nonzero public keys");
+    }
     let mut policy = ConfigPolicyV2::default();
     policy.admin_authorities[0] = initial_admin_authority.to_bytes().into();
     policy.service_authorities[0] = service_authority.to_bytes().into();
@@ -520,6 +523,34 @@ mod tests {
             .is_err(),
             "v2_verifiers_per_auction above MAX_VERIFIERS_PER_AUCTION must be rejected"
         );
+    }
+
+    #[test]
+    fn init_config_policy_v2_rejects_zero_authorities() {
+        let zero = Pubkey::default();
+        let valid = Pubkey::new_unique();
+        for (admin, service) in [(zero, valid), (valid, zero), (zero, zero)] {
+            let args = Args::parse_from([
+                "init-config-policy-v2",
+                "--initial-admin-authority",
+                &admin.to_string(),
+                "--service-authority",
+                &service.to_string(),
+                "--test-validator-account-file",
+                "policy.json",
+            ]);
+            assert!(
+                desired_policy(
+                    admin,
+                    service,
+                    false,
+                    StandardTierWindowOverrides::default(),
+                    &args,
+                )
+                .is_err(),
+                "zero authority accepted for admin {admin} and service {service}"
+            );
+        }
     }
 
     #[test]

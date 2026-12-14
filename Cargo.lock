@@ -63,7 +63,7 @@ dependencies = [
 [[package]]
 name = "ambient-auction-api"
 version = "0.1.0"
-source = "git+https://github.com/ambient-xyz/auction-api?rev=5cc1ca33d0feb02fc7c25a863cbe9b7d5e67c1e3#5cc1ca33d0feb02fc7c25a863cbe9b7d5e67c1e3"
+source = "git+https://github.com/ambient-xyz/auction-api?rev=a3766e9e47ca4f7237dd1654dd89ea0a60c3cdc0#a3766e9e47ca4f7237dd1654dd89ea0a60c3cdc0"
 dependencies = [
  "bitflags",
  "borsh 0.10.4",
@@ -80,7 +80,7 @@ dependencies = [
 [[package]]
 name = "ambient-auction-client"
 version = "0.1.0"
-source = "git+https://github.com/ambient-xyz/auction-api?rev=5cc1ca33d0feb02fc7c25a863cbe9b7d5e67c1e3#5cc1ca33d0feb02fc7c25a863cbe9b7d5e67c1e3"
+source = "git+https://github.com/ambient-xyz/auction-api?rev=a3766e9e47ca4f7237dd1654dd89ea0a60c3cdc0#a3766e9e47ca4f7237dd1654dd89ea0a60c3cdc0"
 dependencies = [
  "ambient-auction-api",
  "bincode",

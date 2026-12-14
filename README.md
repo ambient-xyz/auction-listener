@@ -63,7 +63,7 @@ Before it writes a file or sends a transaction, it makes sure that the policy pa
 
 You must pass `--initial-admin-authority`, `--service-authority`, and at least one of `--test-validator-account-file` or `--payer-keypair`.
 If you omit `--payer-keypair`, you must not pass `--cluster-rpc`, `--lookup-table`, `--compute-unit-limit`, or `--compute-unit-price`.
-The admin authority and the service authority must be distinct public keys.
+The admin authority and the service authority must be distinct, nonzero public keys.
 
 Supported flags:
 
@@ -90,7 +90,8 @@ cargo run --locked --bin init-config-policy-v2 -- \
   --test-validator-account-file policy-v2.json
 ```
 
-Initialize a live cluster account:
+Live initialization requires a program built with `dev-config-policy-init`.
+On a cluster with that feature enabled, run the following command.
 
 ```sh
 cargo run --locked --bin init-config-policy-v2 -- \

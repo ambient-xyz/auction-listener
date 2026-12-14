@@ -42,8 +42,8 @@ bytemuck = { version = "1.22.0", features = ["derive", "const_zeroed"] }
 solana-account-decoder-client-types = "=2.3.13"
 solana-client = "=2.3.13"
 solana-sdk = "=2.3.1"
-ambient-auction-api = { git = "https://github.com/ambient-xyz/auction-api", rev = "5cc1ca33d0feb02fc7c25a863cbe9b7d5e67c1e3", features = ["serde"] }
-ambient-auction-client = { git = "https://github.com/ambient-xyz/auction-api", rev = "5cc1ca33d0feb02fc7c25a863cbe9b7d5e67c1e3" }
+ambient-auction-api = { git = "https://github.com/ambient-xyz/auction-api", rev = "a3766e9e47ca4f7237dd1654dd89ea0a60c3cdc0", features = ["serde"] }
+ambient-auction-client = { git = "https://github.com/ambient-xyz/auction-api", rev = "a3766e9e47ca4f7237dd1654dd89ea0a60c3cdc0" }
 tokio = { version = "1.45.0", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 thiserror = "2"
 log = "0"
