@@ -11,6 +11,7 @@ use solana_sdk::{
 };
 use std::path::PathBuf;
 
+/// Submit a V2 bundle verification dispute transaction.
 #[derive(Parser, Debug)]
 struct Cli {
     /// Solana RPC cluster URL

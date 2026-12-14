@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 const MAX_SLOT_HISTORY_ENTRIES: u64 = SLOT_HASHES_MAX_ENTRIES as u64;
 
+/// Patch an existing on-chain ConfigPolicyV2 account.
 #[derive(Parser, Debug)]
 struct Cli {
     /// Solana RPC cluster URL

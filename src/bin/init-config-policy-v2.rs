@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 const STANDARD_TIER_CONFIG_INDEX: usize = 2;
 const MAX_SLOT_HISTORY_ENTRIES: u64 = SLOT_HASHES_MAX_ENTRIES as u64;
 
+/// Initialize a ConfigPolicyV2 account or write a local validator account fixture.
 #[derive(Parser, Debug)]
 struct Args {
     /// Write a solana-test-validator --account JSON file for local bootstrap
