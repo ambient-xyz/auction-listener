@@ -69,7 +69,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 [[package]]
 name = "ambient-auction-api"
 version = "0.1.0"
-source = "git+https://github.com/ambient-xyz/auction-api?rev=1e13792b927780ec150e2a4e58675e2e4fadb637#1e13792b927780ec150e2a4e58675e2e4fadb637"
+source = "git+https://github.com/ambient-xyz/auction-api?rev=14e1d52ca6373ad77c4b4e3f38c523209acb4e4e#14e1d52ca6373ad77c4b4e3f38c523209acb4e4e"
 dependencies = [
  "bitflags",
  "borsh 0.10.4",
@@ -86,7 +86,7 @@ dependencies = [
 [[package]]
 name = "ambient-auction-client"
 version = "0.1.0"
-source = "git+https://github.com/ambient-xyz/auction-api?rev=1e13792b927780ec150e2a4e58675e2e4fadb637#1e13792b927780ec150e2a4e58675e2e4fadb637"
+source = "git+https://github.com/ambient-xyz/auction-api?rev=14e1d52ca6373ad77c4b4e3f38c523209acb4e4e#14e1d52ca6373ad77c4b4e3f38c523209acb4e4e"
 dependencies = [
  "ambient-auction-api",
  "ambient-auction-transaction",
@@ -143,7 +143,7 @@ dependencies = [
 [[package]]
 name = "ambient-auction-transaction"
 version = "0.1.0"
-source = "git+https://github.com/ambient-xyz/auction-api?rev=1e13792b927780ec150e2a4e58675e2e4fadb637#1e13792b927780ec150e2a4e58675e2e4fadb637"
+source = "git+https://github.com/ambient-xyz/auction-api?rev=14e1d52ca6373ad77c4b4e3f38c523209acb4e4e#14e1d52ca6373ad77c4b4e3f38c523209acb4e4e"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
