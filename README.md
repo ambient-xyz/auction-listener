@@ -1,330 +1,178 @@
 # auction-listener
 
-Rust tooling for observing and reacting to **Ambient Auction** on-chain activity on Solana, backed by **Yellowstone gRPC Geyser**.
-
-This crate provides:
-- a production-oriented `AuctionClient` combining **Solana JSON RPC** + **Yellowstone gRPC** subscriptions,
-- fast, typed decoding of program account updates via `bytemuck::Pod`,
-- end-to-end flows to **submit a job**, **watch the auction**, and optionally **stream inference output** from the winning bidder.
-
----
-
-## Contents
-
-- [Repository layout](#repository-layout)
-- [Defaults](#defaults)
-- [Prerequisites](#prerequisites)
-- [Build and test](#build-and-test)
-- [Workspace assumptions](#workspace-assumptions)
-- [Configuration](#configuration)
-- [Core concepts](#core-concepts)
-- [CLI tools](#cli-tools)
-  - [`watch-auction`](#watch-auction)
-  - [`run-auction`](#run-auction)
-- [Using as a library](#using-as-a-library)
-- [Observability](#observability)
-- [Operational notes](#operational-notes)
----
+This crate provides four command-line tools and shared library code for the Ambient Auction V2 program on Solana.
+The library exposes OpenAI-compatible inference request types in `src/run.rs` and shared V0 transaction helpers in `src/v2_tx.rs`.
+The default Solana JSON-RPC endpoint is `http://localhost:8899` (`CLIENT_URL`), and the default program address is `ambient_auction_api::ID` (`ID`).
 
 ## Repository layout
 
-- `src/lib.rs` — crate entrypoint + default constants
-- `src/listener.rs` — `AuctionClient` (RPC + gRPC), cache warming, wait primitives, job submit flow
-- `src/run.rs` — request/response models, sync + streaming inference helpers, encryption helpers
-- `src/yellowstone_grpc.rs` — Yellowstone client wrapper + account decode helpers
-- `src/error.rs` — crate-level error types
-- `src/bin/*` — CLI utilities (e.g. `watch-auction`, `run-auction`, etc.)
-- `yellowstone-config/` — local geyser plugin artifact/config (optional)
-
----
-
-## Defaults
-
-From `src/lib.rs`:
-
-- `CLIENT_URL`: `http://localhost:8899` (Solana JSON RPC)
-- `YELLOWSTONE_URL`: `http://localhost:10000` (Yellowstone gRPC)
-- `ID`: Ambient Auction program id (`ambient_auction_api::ID`)
-
----
-
-## Prerequisites
-
-- Rust stable toolchain (edition 2021)
-- Solana JSON RPC endpoint (local validator or remote RPC)
-- Yellowstone gRPC endpoint (local geyser-enabled validator or hosted geyser)
-
-Typical local setup:
-- Solana JSON RPC: `http://localhost:8899`
-- Yellowstone gRPC: `http://localhost:10000`
-
----
-
-Configuration support is unconditional. Remove the `global-config` Cargo feature from downstream manifests and build commands.
-The legacy `init-config` CLI builds without a feature flag.
-The current auction program rejects its instruction before account parsing.
-Use the [current program instructions](https://github.com/AmbientCrypto/auction-program#readme) for policy accounts and local validator setup.
-The production program requires `ConfigPolicyV2` at genesis. The development initializer remains a separate program feature.
-
-## Build and test
-
-```bash
-cargo build
-cargo test
-````
-
----
-
-## Workspace assumptions
-
-This crate depends on local path crates:
-
-* `../auction-api` (`ambient-auction-api`)
-* `../auction-client` (`ambient-auction-client`)
-* `../tokenizer` (`tokenizer`)
-
-It is expected to live inside the Ambient/Auction workspace (monorepo or multi-repo checkout) with these paths available.
-
----
-
-## Configuration
-
-### Endpoints
-
-**Library usage:** endpoints are passed explicitly into `AuctionClient::new(...)`.
-
-**CLI usage:** some binaries provide flags, others read environment variables.
-
-* `run-auction` uses flags:
-
-  * `--cluster-rpc` (default: `CLIENT_URL`)
-  * `--yellowstone-url` (default: `YELLOWSTONE_URL`)
-* `watch-auction` uses the environment variable:
-
-  * `YELLOWSTONE_URL` (default: `http://localhost:10000`)
-
-### Inference authorization (optional)
-
-When forwarding inference requests to a winning bidder’s OpenAI-compatible endpoint, the library will set:
-
-* `Authorization: Bearer $INFERENCE_TOKEN`
-
-if `INFERENCE_TOKEN` is present:
-
-```bash
-export INFERENCE_TOKEN="..."
-```
-
----
-
-## Core concepts
-
-### Yellowstone streaming + typed decoding
-
-Yellowstone returns a multiplexed stream of updates. This crate subscribes with `SubscribeRequest` filters and decodes account bytes into `bytemuck::Pod` structs (e.g. `Auction`, `Bid`, `JobRequest`, `RequestBundle`, `BundleRegistry`).
-
-Key decode helpers (`src/yellowstone_grpc.rs`):
-
-* `decode_account_update<A: Pod>(SubscribeUpdate) -> Result<Option<(Pubkey, A)>, YellowstoneGrpcError>`
-* `decode_account_info<A: Pod>(SubscribeUpdateAccountInfo) -> Result<(Pubkey, A), YellowstoneGrpcError>`
-
-### Waiting on-chain state transitions
-
-`AuctionClient::wait_for_account_condition` is the primary primitive:
-
-* subscribes to account updates for a specific pubkey (Yellowstone),
-* fetches the latest state after subscribing,
-* repeatedly evaluates an async predicate until it returns `Some(T)` or errors.
-
-Used by:
-
-* `wait_for_bundle_to_be_auctioned`
-* `wait_for_auction_winner` (waits for `AuctionStatus::Ended` and returns the `Auction` account)
-* `wait_for_job_verification`
-* `wait_for_bundle_to_be_done`
-
-### Bundle registry cache
-
-`get_recent_blockhash_cached()` returns a fresh cached blockhash when available and otherwise falls back to confirmed RPC immediately. Call `AuctionClient::keep_cache_warm()` to keep both the `BundleRegistry` cache and recent blockhash cache updated from Yellowstone; it reconnects after Yellowstone stream errors instead of returning.
-
-### Watching bids (layout-sensitive filter)
-
-`watch_bids` subscribes to `Bid` accounts using:
-
-* a datasize filter (`Bid::LEN`)
-* a memcmp filter at a fixed offset (`offset: 32`) to match a specific `auction_id`
-
-This offset assumes the current `Bid` account layout. If the on-chain struct layout changes (field reordering), the offset must be updated.
-
----
-
-## CLI tools
-
-List binaries:
-
-```bash
-ls src/bin
-```
-
-Run help:
-
-```bash
-cargo run --bin <name> -- --help
-```
-
-### watch-auction
-
-`watch-auction` listens for **Auction account updates** via Yellowstone gRPC and prints decoded `Auction` states.
-
-Configuration:
-
-* `YELLOWSTONE_URL` environment variable (defaults to `http://localhost:10000`)
-
-Run:
-
-```bash
-export YELLOWSTONE_URL="http://localhost:10000"
-cargo run --bin watch-auction
-```
-
-Behavior:
-
-* builds a Yellowstone gRPC client,
-* subscribes to account updates filtered by `Auction::LEN` and program owner `ambient_auction_listener::ID`,
-* prints `(pubkey, Auction)` for each decoded update.
-
-### run-auction
-
-`run-auction` is an end-to-end CLI that:
-
-1. submits a job request on-chain (paid by a local keypair),
-2. waits for the auction to end and reads the on-chain winning bid,
-3. forwards the inference request to the winning bidder’s OpenAI-compatible endpoint (`/v1/chat/completions`) using SSE streaming,
-4. prints model reasoning/output in a `<think>...</think>` style stream,
-5. optionally spawns a background task to reclaim the job request after verification.
-
-Invocation style:
-
-```bash
-cargo run --release --bin run-auction -- <PAYER_KEYPAIR_PATH> <MAX_PRICE_LAMPORTS> < prompt.txt
-```
-
-Key flags (from `src/bin/run-auction.rs`):
-
-* `-r, --cluster-rpc <URL>`: Solana RPC URL (default: `http://localhost:8899`)
-* `-y, --yellowstone-url <URL>`: Yellowstone gRPC URL (default: `http://localhost:10000`)
-* `-b, --additional-bundles <N>`: extra bundles to try if initial bundle is saturated
-* `-m, --model <MODEL>`: model name forwarded to inference (dev only)
-* `-t, --temperature <FLOAT>`
-* `-M, --max-completion-tokens <N>`
-* `-D, --duration-tier <eco|standard|pro>` (default: `standard`)
-* `-C, --context-tier <eco|standard|pro>` (optional override; otherwise derived via tokenization)
-* `-d, --input-data-account-key <PUBKEY>`: skip stdin prompt and use an input data account
-* `-R, --reclaim-job <true|false>` (default: `true`)
-
-Notes:
-
-* If `--input-data-account-key` is **not** provided, `run-auction` reads the prompt from stdin (interactive if the terminal is attached).
-* The payer keypair must be **funded** on the target cluster.
-* The CLI returns non-zero exit codes for common failures (insufficient balance, no bidders, verification failed, etc.).
-
----
-
-## Using as a library
-
-### Create an `AuctionClient`
-
-```rust
-use solana_sdk::pubkey::Pubkey;
-use ambient_auction_listener::{listener::AuctionClient, ID};
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let client = AuctionClient::new(
-        ID,                               // auction program id (ambient_auction_api::ID)
-        "http://localhost:8899".into(),   // solana json rpc url
-        None,                             // keypair path (defaults to ~/.config/solana/id.json)
-        Pubkey::default(),                // vote account (required by some APIs; can be any pubkey if not mining)
-        None,                             // vote authority keypair path (defaults to payer keypair)
-        "http://localhost:10000".into(),  // yellowstone grpc url
-    ).await?;
-
-    Ok(())
-}
-```
-
-### Submit a job (streaming)
-
-The main entrypoint is:
-
-* `listener::submit_job(args, self_private_key) -> InferenceResponse`
-
-It:
-
-1. derives tiers (or uses overrides),
-2. submits `request_job`,
-3. waits for the JobRequest tx/account to reach confirmed status,
-4. waits for the auction to end and reads winning bid data,
-5. forwards an OpenAI-compatible request to the winning bidder endpoint,
-6. optionally spawns a reclaim task to close/reclaim the job request after verification.
-
-**About `Verification` events:**
-`StreamingResponse::Verification { verified: bool }` exists. In practice, verification events may be emitted by the inference backend’s SSE stream. If you want a *local* on-chain verification event appended to an arbitrary stream, use `listener::chain_verification(...)` (not enabled by default inside `submit_job_async`).
-
----
-
-## Observability
-
-The listener registers Prometheus metrics (it registers; it does not expose an HTTP endpoint):
-
-* `run_auction_timings` (histogram vec)
-* `auction_solana_client_timings` (histogram vec)
-* `auction_solana_client_counts` (counter vec)
-* `ambient_auction_listener:reclaim_job_tasks` (gauge)
-
-Embedding services should expose these metrics via their own metrics endpoint.
-
----
-
-## Operational notes
-
-* **Commitment levels:** several subscriptions use `Processed` for lower latency; use `Confirmed`/`Finalized` when you need stronger guarantees.
-* **Idempotency:** reconnects and resubscriptions can occur; downstream effects should be idempotent (keyed by pubkey/signature/slot).
-* **Key management:** default keypair handling writes to `~/.config/solana/id.json`. For production, pass explicit paths and manage secrets.
-* **Blocking behavior:** some waits can block indefinitely if the target accounts never update; apply service-level timeouts where appropriate.
-* **Bid filter offset:** `watch_bids` uses a memcmp offset tied to the current `Bid` layout; update it if the layout changes.
-
----
-
-Configuration cleanup validation on 2026-09-24 used Linux aarch64 and Rust 1.93.1.
-At source commit `541c5f34368bcb27aa948da763c14dd5a151042b`, locked all-target builds and tests passed with default crypto and `--no-default-features`.
-Each run passed 38 library tests, four policy-fixture tests, and seven helper tests.
-Both initializer `--help` commands passed without a configuration feature flag. These commands submit no transactions.
-
-Run the same build and test selections with:
+The source tree contains these modules and binaries:
+
+- `src/lib.rs`: Exports the `run` and `v2_tx` modules, `CLIENT_URL`, and `ID`.
+- `src/run.rs`: Defines inference request types, response types, and HTTP streaming helpers.
+- `src/v2_tx.rs`: Resolves address lookup tables, prepends compute-budget instructions, submits V0 transactions, and decodes program errors.
+- `src/bin/init-config-policy-v2.rs`: Creates a `ConfigPolicyV2` account on a cluster or writes a fixture file for `solana-test-validator`.
+- `src/bin/set-config-policy-v2.rs`: Patches fields on an existing `ConfigPolicyV2` account.
+- `src/bin/dispute-bundle-verification-v2.rs`: Opens a verification dispute against a V2 bundle escrow account.
+- `src/bin/mock-server.rs`: Runs a local HTTP server that simulates an inference backend for testing.
+
+## Prerequisites and tests
+
+You need a Rust stable toolchain with `rustfmt` and `clippy`.
+Live cluster commands also need a reachable Solana JSON-RPC endpoint and a funded keypair file.
+Unit tests run offline with no network access and no live validator.
+
+Run formatting, linting, and all unit tests from the repository root:
 
 ```sh
-cargo build --locked --offline --all-targets
-cargo test --locked --offline --all-targets
-cargo build --locked --offline --all-targets --no-default-features
-cargo test --locked --offline --all-targets --no-default-features
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
 ```
 
-The Linux container used `CARGO_BUILD_JOBS=1` and `CARGO_PROFILE_DEV_DEBUG=0` to fit available memory.
-The preceding listener #23 baseline reproduced the existing macOS `wolf-crypto-sys` E0080 binding failure.
-Linux validation kept crypto enabled and preserved its dependency versions.
-These tests cover compilation, parsing, and generated policy fixtures. They do not establish live listener operation or deployment equivalence.
-
-Fresh merged-dependency validation on 2026-09-25 used source commit `5dd168946fd94eec554e6fdf70da4547eaadd555`.
-The API pin is `45d2dfc029ccd0fce0f3daa672328e32a5e0e8aa`, and the client pin is `36b48f6d4e16f447e90db2a64c8733c4a2763f59`.
-The manifest and lockfile resolve one API source. All other dependency entries remain unchanged.
-The locked Linux build and test commands above passed with default crypto and `--no-default-features`.
-Each selection passed all 49 tests. Both initializer help commands also passed with default crypto:
+If you want to inspect the current flags for any binary, run its help command:
 
 ```sh
-cargo run --locked --offline --bin init-config -- --help
-cargo run --locked --offline --bin init-config-policy-v2 -- --help
+cargo run --locked --bin init-config-policy-v2 -- --help
+cargo run --locked --bin set-config-policy-v2 -- --help
+cargo run --locked --bin dispute-bundle-verification-v2 -- --help
+cargo run --locked --bin mock-server -- --help
 ```
 
-The earlier results remain historical evidence. The Linux toolchain and resource limits remain the same.
-The repin changes no listener behavior and establishes no deployment equivalence.
+## Shared transaction flags
+
+The three V2 Solana binaries share transaction flags from `src/v2_tx.rs`.
+An address lookup table is an on-chain list of account addresses that shrinks V0 transactions.
+A compute unit limit caps execution work, and a compute unit price adds a priority fee in micro-lamports (millionths of a lamport).
+
+You can pass these flags to `init-config-policy-v2` (with `--payer-keypair`), `set-config-policy-v2`, and `dispute-bundle-verification-v2`:
+
+- `-r`, `--cluster-rpc <CLUSTER_RPC>`: Sets the Solana JSON-RPC URL. Defaults to `http://localhost:8899`.
+- `--lookup-table <PUBKEY>`: Adds an active address lookup table to the V0 message. You can repeat this flag.
+- `--compute-unit-limit <UNITS>`: Requests a compute unit limit from `1` through `1400000`.
+- `--compute-unit-price <MICRO_LAMPORTS>`: Requests a compute unit price in micro-lamports.
+
+Each V2 binary fetches lookup tables in batches of 100 accounts and rejects deactivated tables.
+When an instruction fails, the binary decodes custom Ambient Auction error codes without mislabeling errors from other programs.
+
+## init-config-policy-v2
+
+`init-config-policy-v2` builds a `ConfigPolicyV2` account (the on-chain policy configuration for V2 auctions).
+It writes a JSON file for `solana-test-validator --account`, submits an initialization transaction to a live cluster, or does both.
+Before it writes a file or sends a transaction, it makes sure that the policy passes `ConfigPolicyV2::validate`.
+
+You must pass `--initial-admin-authority`, `--service-authority`, and at least one of `--test-validator-account-file` or `--payer-keypair`.
+If you omit `--payer-keypair`, you must not pass `--cluster-rpc`, `--lookup-table`, `--compute-unit-limit`, or `--compute-unit-price`.
+The admin authority and the service authority must be distinct, nonzero public keys.
+
+Supported flags:
+
+- `--test-validator-account-file <PATH>`: Writes a JSON account file for `solana-test-validator`.
+- `--payer-keypair <PATH>`: Reads the fee-payer keypair file and submits the initialization transaction.
+- `--initial-admin-authority <PUBKEY>`: Places this key in `admin_authorities[0]`.
+- `--service-authority <PUBKEY>`: Places this key in `service_authorities[0]`.
+- `--enable-page-backed-finalize-payout`: Adds `AllowServicePageBackedFinalizePayout` alongside the default bypass flag.
+- `--standard-settlement-window-slots <SLOTS>`: Overrides the Standard tier settlement window in slots.
+- `--standard-result-window-slots <SLOTS>`: Overrides the Standard tier result window in slots.
+- `--standard-verification-window-slots <SLOTS>`: Overrides the Standard tier verification window in slots.
+- `--standard-claim-window-slots <SLOTS>`: Overrides the Standard tier claim window in slots.
+- `--minimum-bundle-auction-pairs <COUNT>`: Overrides the minimum bundle and auction account pairs per request.
+- `--max-auction-credits-per-update <CREDITS>`: Overrides the maximum auction credits per update.
+- `--v2-verifiers-per-auction <COUNT>`: Sets verifiers drawn per V2 auction (`1` through `MAX_VERIFIERS_PER_AUCTION`).
+- `--v2-verifier-quorum <COUNT>`: Sets the quorum (minimum agreeing verifiers) per V2 auction. Must not exceed `--v2-verifiers-per-auction` or `2`.
+
+Write a local validator fixture file:
+
+```sh
+cargo run --locked --bin init-config-policy-v2 -- \
+  --initial-admin-authority <ADMIN_PUBKEY> \
+  --service-authority <SERVICE_PUBKEY> \
+  --test-validator-account-file policy-v2.json
+```
+
+Live initialization requires a program built with `dev-config-policy-init`.
+On a cluster with that feature enabled, run the following command.
+
+```sh
+cargo run --locked --bin init-config-policy-v2 -- \
+  --cluster-rpc http://localhost:8899 \
+  --payer-keypair payer.json \
+  --initial-admin-authority <ADMIN_PUBKEY> \
+  --service-authority <SERVICE_PUBKEY>
+```
+
+## set-config-policy-v2
+
+`set-config-policy-v2` reads the current on-chain `ConfigPolicyV2` account, applies one subcommand patch, and submits the transaction.
+It makes sure that `--authority-keypair` belongs to `admin_authorities` and that the patched policy passes `ConfigPolicyV2::validate`.
+If the requested value already matches the on-chain policy, the binary prints a no-op message and submits no transaction.
+
+Top-level flags:
+
+- `--authority-keypair <PATH>`: Admin keypair used as both policy authority and transaction fee payer.
+- `-r`, `--cluster-rpc <CLUSTER_RPC>`, `--lookup-table <PUBKEY>`, `--compute-unit-limit <UNITS>`, `--compute-unit-price <MICRO_LAMPORTS>`: Shared transaction flags.
+
+Available subcommands:
+
+- `flags`: Replaces all flags with `--set-bits <U64>` (rejects unknown bits), or toggles named flags with `--enable` and `--disable`. Valid flag names are `open-escrow-args-bypass`, `commit-override`, `result-post-override`, `finalize-override`, `page-backed-finalize-bypass`, and `page-backed-finalize-payout`.
+- `admin-authority`: Replaces slot `--index <0..7>` with `--pubkey <PUBKEY>`.
+- `service-authority`: Replaces slot `--index <0..15>` with `--pubkey <PUBKEY>`.
+- `verifier-settings`: Sets `--v2-verifiers-per-auction <COUNT>` and `--v2-verifier-quorum <COUNT>`.
+- `max-auction-credits-per-update`: Sets `--value <CREDITS>`.
+- `dispute-settings`: Sets `--missed-verification-dispute-window-slots`, `--dispute-verification-window-slots`, `--paid-verification-dispute-window-slots`, and `--paid-verification-dispute-bond-lamports`.
+- `tier-config`: Patches one tier (`--tier eco|small|standard|pro|large`) while keeping unspecified fields unchanged. Override flags are `--bid-reveal-duration`, `--active-auction-duration`, `--bundle-duration`, `--requests-per-bundle`, `--max-context-length-tokens`, `--job-submission-duration-slots`, `--bid-commitment-amount-multiplier`, `--auction-credits-multiplier`, `--settlement-window-slots`, `--result-window-slots`, `--verification-window-slots`, and `--claim-window-slots`.
+
+Example command that enables a policy flag:
+
+```sh
+cargo run --locked --bin set-config-policy-v2 -- \
+  --cluster-rpc http://localhost:8899 \
+  --authority-keypair admin.json \
+  flags --enable page-backed-finalize-payout
+```
+
+## dispute-bundle-verification-v2
+
+`dispute-bundle-verification-v2` opens a verification dispute for a V2 bundle escrow account.
+A bundle escrow is the on-chain account that holds payment funds for a batch of inference jobs.
+For `paid-verdict-dispute`, the instruction automatically includes the verifier history account (`AUCTION_VERIFIERS_HISTORY_ID`).
+
+Supported flags:
+
+- `--dispute-payer-keypair <PATH>`: Keypair that pays account rent and any dispute bond.
+- `--bundle-escrow <PUBKEY>`: V2 bundle escrow account to dispute.
+- `--kind <missed-verification|paid-verdict-dispute>`: Dispute kind to submit.
+- `--round <ROUND>`: Optional dispute round index for follow-up disputes on the same escrow.
+- `--bond-refund-recipient <PUBKEY>`: Account that receives rent and any refundable bond. Defaults to the dispute payer.
+- `-r`, `--cluster-rpc <CLUSTER_RPC>`, `--lookup-table <PUBKEY>`, `--compute-unit-limit <UNITS>`, `--compute-unit-price <MICRO_LAMPORTS>`: Shared transaction flags.
+
+Example command:
+
+```sh
+cargo run --locked --bin dispute-bundle-verification-v2 -- \
+  --cluster-rpc http://localhost:8899 \
+  --dispute-payer-keypair payer.json \
+  --bundle-escrow <BUNDLE_ESCROW_PUBKEY> \
+  --kind missed-verification
+```
+
+## mock-server
+
+`mock-server` starts an HTTP server on `0.0.0.0:3002` that simulates an inference node during local testing.
+It serves three routes: `GET /health`, `POST /v1/chat/completions` (both streaming and non-streaming), and `POST /ambient/v1/inference/verify`.
+If you set `--error-rate` above `0.0`, the server injects HTTP errors, mid-stream error events, and abrupt stream drops at that probability.
+
+Supported flags:
+
+- `--tps <TPS>`: Target tokens per second for streaming responses. Defaults to `40`.
+- `--min-delay <SECONDS>`: Minimum response delay in seconds. Defaults to `1`.
+- `--max-delay <SECONDS>`: Maximum response delay in seconds. Defaults to `60`.
+- `--max-load <FLOAT>`: Upper bound for the random load reported by `/health`. Defaults to `1.0`.
+- `--max-verification-delay <SECONDS>`: Maximum random delay in seconds for `/ambient/v1/inference/verify`. Defaults to `15`.
+- `--error-rate <FLOAT>`: Error injection probability from `0.0` through `1.0`. Defaults to `0.0`.
+
+Start the mock server locally:
+
+```sh
+cargo run --locked --bin mock-server -- --tps 40 --error-rate 0.0
+```

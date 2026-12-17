@@ -1,48 +1,22 @@
-use crate::listener::AuctionClient;
-use crate::yellowstone_grpc::YellowstoneGrpcError;
-use ambient_auction_api::{Auction, Bid, BidStatus, JobRequest, RequestBundle, RequestTier};
 use axum::http::HeaderMap;
-use base64::prelude::BASE64_STANDARD;
-use base64::Engine as _;
 use futures_util::StreamExt as _;
 use futures_util::{stream::BoxStream, Stream};
 use reqwest_eventsource::{CannotCloneRequestError, Event, EventSource};
 use serde::{Deserialize, Serialize};
 use solana_client::{client_error::ClientError, nonblocking::pubsub_client::PubsubClientError};
 use solana_sdk::pubkey::ParsePubkeyError;
-use solana_sdk::signature::Keypair;
 use solana_sdk::{message::CompileError, pubkey::Pubkey, signer::SignerError};
 use std::collections::HashMap;
 use std::error::Error as _;
-use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::time::Duration;
 use std::vec;
-use std::{future::Future, net::IpAddr, sync::Arc};
+use std::{future::Future, net::IpAddr};
 use thiserror::Error as ThisError;
 use tokenizer::ChatMessage;
 use tokio::sync::mpsc::error::SendError;
-use tokio::sync::oneshot;
 use tracing::{info_span, instrument, Instrument as _};
-use yellowstone_grpc_client::GeyserGrpcClientError;
-
-#[cfg(feature = "crypto")]
-pub use wolf_crypto::buf::Iv;
-
-#[cfg(not(feature = "crypto"))]
-pub struct Iv;
-
-#[cfg(not(feature = "crypto"))]
-impl Iv {
-    pub fn new(_bytes: [u8; 16]) -> Self {
-        Self
-    }
-
-    pub fn copy(&self) -> Self {
-        Self
-    }
-}
 
 pub const TIMEOUT: Duration = Duration::from_secs(1200);
 
@@ -222,25 +196,6 @@ pub enum ToolChoice {
     Object(HashMap<String, serde_json::Value>),
 }
 
-#[derive(Debug)]
-pub struct SubmitJobArgs {
-    /// The keypair that will pay for the auction
-    pub payer_keypair: Arc<Keypair>,
-    /// The maximum amount of Lamports to spend on the auction. This is paid into escrow.
-    pub max_price: u64,
-    pub max_price_per_output_token: u64,
-    /// A pubsub + RPC client wrapped in an Arc for convenient sharing.
-    pub client: Arc<AuctionClient>,
-    pub additional_bundles: Option<u64>,
-    pub encrypt_with_client_publickey: Option<[u8; 32]>,
-    // pub node_private_key: Option<[u8; 32]>,
-    pub inference_args: InferenceArgs,
-    pub duration_tier: Option<RequestTier>,
-    pub context_tier_override: Option<RequestTier>,
-    pub input_data_account: Option<Pubkey>,
-    pub reclaim: Option<bool>,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct InferenceRequest {
     /// The job request key
@@ -327,9 +282,9 @@ pub enum Error {
     #[error("An Internal error ocurred: {0}")]
     Internal(String),
     #[error("Solana RPC Client error: {0}")]
-    RPC(#[from] ClientError),
+    RPC(#[source] Box<ClientError>),
     #[error("Pubsub client error: {0}")]
-    Pubsub(#[from] PubsubClientError),
+    Pubsub(#[source] Box<PubsubClientError>),
     #[error("I/O Error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Got unexpected account bytes.")]
@@ -354,7 +309,7 @@ pub enum Error {
     #[error("The input prompt was either empty or malformed")]
     InvalidInput,
     #[error("Event source connection error: {0}")]
-    EventSource(#[from] reqwest_eventsource::Error),
+    EventSource(#[source] Box<reqwest_eventsource::Error>),
     #[error("BUG: JSON encoder/decoder error, there's a malformed request: {0}")]
     JsonEncode(#[from] serde_json::Error),
     #[error("There were no bidders for this auction. Please try again.")]
@@ -363,12 +318,6 @@ pub enum Error {
     BundleSaturated,
     #[error("BUG: Account data bytes mismatch: {0}")]
     Bytemuck(bytemuck::PodCastError),
-    #[error("Yellowstone Client Error: {0}")]
-    YellowstoneGrpc(#[from] YellowstoneGrpcError),
-    #[error("Yellowstone GRPC Client Error: {0}")]
-    Grpc(#[from] GeyserGrpcClientError),
-    #[error("Auction Listener Error: {0}")]
-    AuctionListener(#[from] crate::error::Error),
     #[error("Error encrypting inference")]
     InferenceEncryption,
     #[error("Failed to send inference response")]
@@ -385,6 +334,24 @@ pub enum Error {
     AuctionFailed,
     #[error("Auction status receiver dropped")]
     AuctionErrorChannel,
+}
+
+impl From<ClientError> for Error {
+    fn from(value: ClientError) -> Self {
+        Self::RPC(Box::new(value))
+    }
+}
+
+impl From<PubsubClientError> for Error {
+    fn from(value: PubsubClientError) -> Self {
+        Self::Pubsub(Box::new(value))
+    }
+}
+
+impl From<reqwest_eventsource::Error> for Error {
+    fn from(value: reqwest_eventsource::Error) -> Self {
+        Self::EventSource(Box::new(value))
+    }
 }
 
 impl From<bytemuck::PodCastError> for Error {
@@ -521,23 +488,6 @@ pub struct ContentDelta {
     pub tool_calls: Option<Vec<StreamingToolCall>>,
 }
 
-impl ContentDelta {
-    pub fn encrypt(&mut self, shared_secret: [u8; 32], iv: Iv) -> Result<(), AuctionError> {
-        if let Some(text) = &self.content {
-            self.content = Some(BASE64_STANDARD.encode(encrypt_with_iv(
-                text.as_bytes(),
-                shared_secret,
-                iv.copy(),
-            )?));
-        }
-        if let Some(text) = &self.reasoning_content {
-            self.reasoning_content =
-                Some(BASE64_STANDARD.encode(encrypt_with_iv(text.as_bytes(), shared_secret, iv)?));
-        }
-        Ok(())
-    }
-}
-
 #[derive(Deserialize, Serialize, Debug)]
 pub struct ContentChoice {
     pub index: usize,
@@ -560,11 +510,6 @@ pub struct Usage {
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(untagged)]
 pub enum StreamingResponse {
-    Lifecycle {
-        object: String,
-        #[serde(flatten)]
-        event: Box<LifecycleEvent>,
-    },
     Content {
         id: String,
         object: String,
@@ -579,52 +524,6 @@ pub enum StreamingResponse {
     Verification {
         verified: bool,
     },
-}
-
-impl StreamingResponse {
-    pub fn lifecycle(event: LifecycleEvent) -> Self {
-        Self::Lifecycle {
-            object: "ambient.lifecycle".to_owned(),
-            event: Box::new(event),
-        }
-    }
-}
-
-/// Stripped down version of the `Bid` struct that can be
-/// shown to end users.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct BidInfo {
-    authority: Pubkey,
-    auction: Pubkey,
-    price_hash: Pubkey,
-    price_per_output_token: Option<NonZeroU64>,
-    status: BidStatus,
-    public_key: [u8; 32],
-}
-
-impl From<Bid> for BidInfo {
-    fn from(bid: Bid) -> Self {
-        BidInfo {
-            authority: bid.authority.inner().into(),
-            auction: bid.auction.inner().into(),
-            price_hash: bid.price_hash.into(),
-            price_per_output_token: bid.price_per_output_token,
-            status: bid.status,
-            public_key: bid.public_key,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-#[serde(tag = "type", content = "content", rename_all = "camelCase")]
-pub enum LifecycleEvent {
-    JobRequested(Box<JobRequest>),
-    Bundled(RequestBundle),
-    AuctionStarted(Auction),
-    Bid(BidInfo),
-    WinningBid(BidInfo),
-    AuctionEnded(Auction),
-    RequestForwarded(IpAddr, u16),
 }
 
 /// Wrapper for serializing and deserializing Pubkey's as strings.
@@ -721,20 +620,6 @@ pub struct SyncResponse {
 pub enum InferenceResponse<'a> {
     Sync(Box<SyncResponse>),
     Stream(BoxStream<'a, Result<StreamingResponse, Error>>),
-}
-
-/// Results from running an auction.
-pub struct RunAuction {
-    pub inference_request: InferenceRequest,
-    pub bundle: Pubkey,
-    pub data_ip: IpAddr,
-    pub data_port: u16,
-    pub encryption_publickey: [u8; 32],
-    pub job_request_id: Pubkey,
-    pub winning_bidder: Pubkey,
-    pub winning_bid_price: Option<u64>,
-    pub context_length_tier: RequestTier,
-    pub expiry_duration_tier: RequestTier,
 }
 
 pub fn tracing_headers() -> HeaderMap {
@@ -846,7 +731,7 @@ pub async fn stream_completion(
     Ok(es.filter_map(async move |event| match event {
         Ok(Event::Open) => None,
         Ok(Event::Message(event)) => {
-            log::trace!("Event data: {}", &event.data);
+            log::trace!("Event data: {}", event.data);
             if event.data == "[DONE]" {
                 tracing::info!("Received end of stream.");
 
@@ -942,67 +827,6 @@ pub async fn completion(
             ))
         }
     }
-}
-
-///Waits for a `JobRequest` with pubkey `job` to be verified.
-#[instrument]
-pub async fn wait_for_verification(client: Arc<AuctionClient>, job: Pubkey) -> Result<bool, Error> {
-    log::info!("Waiting for verification");
-    let (ready_tx, ready_rx) = oneshot::channel();
-    let task =
-        tokio::spawn(async move { client.wait_for_job_verification(job, Some(ready_tx)).await });
-    if ready_rx.await.is_err() {
-        return Ok(false);
-    }
-    Ok(task
-        .await?
-        .inspect_err(|e| {
-            log::info!("Failed while waiting for verification: {e}");
-        })
-        .map(|v| v.0)
-        .unwrap_or(false))
-}
-
-/// Encrypts `plaintext` with `shared_secret` using AES-256-CTR.
-///
-/// The initialization vector is always randomly generated to prevent potential misuse.
-#[allow(clippy::result_large_err)]
-pub fn encrypt(plaintext: &[u8], shared_secret: [u8; 32]) -> Result<(Vec<u8>, [u8; 16]), Error> {
-    let iv = rand::random();
-    let encrypted = encrypt_with_iv(plaintext, shared_secret, Iv::new(iv))?;
-
-    Ok((encrypted, iv))
-}
-
-/// Encrypts `plaintext` with `shared_secret` using AES-256-CTR and the provided
-/// initialization vector.
-#[cfg(feature = "crypto")]
-#[allow(clippy::result_large_err)]
-pub fn encrypt_with_iv(
-    plaintext: &[u8],
-    shared_secret: [u8; 32],
-    iv: Iv,
-) -> Result<Vec<u8>, Error> {
-    use wolf_crypto::aes::{AesCtr, Key};
-    let key = Key::Aes256(shared_secret);
-    let mut encrypted = vec![0; plaintext.len()];
-    AesCtr::new(&key, &iv)
-        .map_err(|_| Error::InferenceEncryption)?
-        .try_apply_keystream(plaintext, &mut encrypted)
-        .unit_err(())
-        .map_err(|_| Error::InferenceEncryption)?;
-
-    Ok(encrypted)
-}
-
-#[cfg(not(feature = "crypto"))]
-#[allow(clippy::result_large_err)]
-pub fn encrypt_with_iv(
-    _plaintext: &[u8],
-    _shared_secret: [u8; 32],
-    _iv: Iv,
-) -> Result<Vec<u8>, Error> {
-    Err(Error::InferenceEncryption)
 }
 
 #[cfg(test)]
