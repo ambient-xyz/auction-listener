@@ -644,6 +644,7 @@ pub static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .read_timeout(TIMEOUT)
         .timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap()
 });
@@ -811,10 +812,21 @@ pub async fn completion(
     if let Ok(token) = std::env::var("INFERENCE_TOKEN") {
         http_request = http_request.header("Authorization", format!("Bearer {token}"));
     }
-    let resp: FallibleResponse<Box<SyncResponse>, AuctionError> = http_request
+    let response = http_request
         .send()
         .instrument(info_span!("completions_http", job_request_id = request.request_id, data_ip = %data_ip, data_port = data_port))
-        .await?
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        tracing::error!(%status, %data_ip, data_port, "Upstream completions endpoint returned non-success status");
+        if status.is_client_error() || status.is_server_error() {
+            return Err(response.error_for_status().unwrap_err().into());
+        }
+        return Err(Error::Internal(format!(
+            "Upstream completions endpoint returned unexpected HTTP status {status}"
+        )));
+    }
+    let resp: FallibleResponse<Box<SyncResponse>, AuctionError> = response
         .json()
         .await
         .inspect_err(|e| tracing::error!(error = ?e, data_ip = ?data_ip, data_port, "Error in completions endpoint"))?;
@@ -832,6 +844,61 @@ pub async fn completion(
 #[cfg(test)]
 mod test {
     use super::*;
+    use axum::{
+        http::{header, StatusCode},
+        response::IntoResponse,
+        routing::any,
+        Router,
+    };
+    use std::net::Ipv4Addr;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::const_new(());
+
+    struct EnvGuard {
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(val: &str) -> Self {
+            let prev = std::env::var("INFERENCE_TOKEN").ok();
+            // Safety: tests hold ENV_LOCK across the lifetime of EnvGuard.
+            std::env::set_var("INFERENCE_TOKEN", val);
+            Self { prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("INFERENCE_TOKEN", v),
+                None => std::env::remove_var("INFERENCE_TOKEN"),
+            }
+        }
+    }
+
+    fn sample_request() -> InferenceRequest {
+        InferenceRequest {
+            request_id: "test-req-1".to_string(),
+            slot: Some(1),
+            args: InferenceArgs {
+                messages: vec![InferenceMessage::User {
+                    content: Some(MessageContent::Text("hello".to_string())),
+                }],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn valid_sync_response_json() -> &'static str {
+        r#"{"id":"chatcmpl-test","object":"chat.completion","created":0,"model":"test","choices":[]}"#
+    }
+
     #[test]
     fn test_broken_response() {
         let resp_raw = r#"
@@ -853,5 +920,205 @@ mod test {
             }"#;
         // this should decode properly
         let _decoded: StreamingResponse = serde_json::from_str(resp_raw).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_completion_and_stream_reject_3xx_redirects_without_following_or_leaking_auth() {
+        let _lock = ENV_LOCK.lock().await;
+        let _env = EnvGuard::set("super-secret-inference-token");
+
+        let statuses = [
+            StatusCode::MOVED_PERMANENTLY,  // 301
+            StatusCode::FOUND,              // 302
+            StatusCode::SEE_OTHER,          // 303
+            StatusCode::TEMPORARY_REDIRECT, // 307
+            StatusCode::PERMANENT_REDIRECT, // 308
+        ];
+
+        for status in statuses {
+            // 1. Cross-port redirect target (verifies zero SSRF / zero redirect hits).
+            let cross_hits = Arc::new(AtomicUsize::new(0));
+            let cross_hits_sync = Arc::clone(&cross_hits);
+            let cross_hits_stream = Arc::clone(&cross_hits);
+
+            let target_app = Router::new()
+                .route(
+                    "/sync-target",
+                    any(move || {
+                        let hits = Arc::clone(&cross_hits_sync);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                valid_sync_response_json(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/stream-target",
+                    any(move || {
+                        let hits = Arc::clone(&cross_hits_stream);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                "data: [DONE]\n\n",
+                            )
+                        }
+                    }),
+                );
+
+            let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_addr = target_listener.local_addr().unwrap();
+            let target_handle = tokio::spawn(async move {
+                let _ = axum::serve(target_listener, target_app).await;
+            });
+
+            // 2. Same-host redirector (tests both same-host auth-leak prevention and
+            //    cross-port redirect refusal, plus JSON-bearing 3xx fail-closed handling).
+            let same_host_hits = Arc::new(AtomicUsize::new(0));
+            let auth_leaked = Arc::new(AtomicBool::new(false));
+
+            for same_host in [true, false] {
+                let sh_hits = Arc::clone(&same_host_hits);
+                let sh_auth = Arc::clone(&auth_leaked);
+                let cross_sync_loc = format!("http://{target_addr}/sync-target");
+                let cross_stream_loc = format!("http://{target_addr}/stream-target");
+
+                let sync_loc = if same_host {
+                    "/stolen-sync".to_string()
+                } else {
+                    cross_sync_loc
+                };
+                let stream_loc = if same_host {
+                    "/stolen-stream".to_string()
+                } else {
+                    cross_stream_loc
+                };
+
+                let sh_hits_sync = Arc::clone(&sh_hits);
+                let sh_auth_sync = Arc::clone(&sh_auth);
+                let sh_hits_stream = Arc::clone(&sh_hits);
+                let sh_auth_stream = Arc::clone(&sh_auth);
+
+                let sync_redirector = Router::new()
+                    .route(
+                        "/v1/chat/completions",
+                        any(move || {
+                            let loc = sync_loc.clone();
+                            async move {
+                                (
+                                    status,
+                                    [
+                                        (header::LOCATION, loc),
+                                        (header::CONTENT_TYPE, "application/json".to_string()),
+                                    ],
+                                    valid_sync_response_json(),
+                                )
+                                    .into_response()
+                            }
+                        }),
+                    )
+                    .route(
+                        "/stolen-sync",
+                        any(move |headers: HeaderMap| {
+                            let hits = Arc::clone(&sh_hits_sync);
+                            let auth = Arc::clone(&sh_auth_sync);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                if headers.get(header::AUTHORIZATION).is_some() {
+                                    auth.store(true, Ordering::SeqCst);
+                                }
+                                (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "application/json")],
+                                    valid_sync_response_json(),
+                                )
+                            }
+                        }),
+                    );
+
+                let sync_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let sync_port = sync_listener.local_addr().unwrap().port();
+                let sync_handle = tokio::spawn(async move {
+                    let _ = axum::serve(sync_listener, sync_redirector).await;
+                });
+
+                let sync_res =
+                    completion(sample_request(), IpAddr::V4(Ipv4Addr::LOCALHOST), sync_port).await;
+                sync_handle.abort();
+
+                assert!(
+                    sync_res.is_err(),
+                    "completion must fail closed on {status} (same_host={same_host})"
+                );
+
+                let stream_redirector = Router::new()
+                    .route(
+                        "/v1/chat/completions",
+                        any(move || {
+                            let loc = stream_loc.clone();
+                            async move { (status, [(header::LOCATION, loc)], "").into_response() }
+                        }),
+                    )
+                    .route(
+                        "/stolen-stream",
+                        any(move |headers: HeaderMap| {
+                            let hits = Arc::clone(&sh_hits_stream);
+                            let auth = Arc::clone(&sh_auth_stream);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                if headers.get(header::AUTHORIZATION).is_some() {
+                                    auth.store(true, Ordering::SeqCst);
+                                }
+                                (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    "data: [DONE]\n\n",
+                                )
+                            }
+                        }),
+                    );
+
+                let stream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let stream_port = stream_listener.local_addr().unwrap().port();
+                let stream_handle = tokio::spawn(async move {
+                    let _ = axum::serve(stream_listener, stream_redirector).await;
+                });
+
+                let stream_res = stream_completion(
+                    sample_request(),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    stream_port,
+                )
+                .await;
+                stream_handle.abort();
+
+                assert!(
+                    stream_res.is_err(),
+                    "stream_completion must fail closed on {status} (same_host={same_host})"
+                );
+            }
+
+            target_handle.abort();
+
+            assert_eq!(
+                cross_hits.load(Ordering::SeqCst),
+                0,
+                "HTTP_CLIENT must never follow {status} cross-host redirect"
+            );
+            assert_eq!(
+                same_host_hits.load(Ordering::SeqCst),
+                0,
+                "HTTP_CLIENT must never follow {status} same-host redirect"
+            );
+            assert!(
+                !auth_leaked.load(Ordering::SeqCst),
+                "Authorization: Bearer INFERENCE_TOKEN leaked on {status} redirect"
+            );
+        }
     }
 }
